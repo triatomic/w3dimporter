@@ -6760,17 +6760,43 @@ global rnPendingFile = undefined
 -- Preserve the one-time importer init the old tail performed (profiles, prefs).
 W3DImporterInit.init()
 
-macroScript W3D_Importer
-    category:"W3D Tools"
-    toolTip:"W3D Importer"
-    buttonText:"W3D Importer"
+-- True when the file already holds `text` (line endings and spacing ignored).
+fn w3dFileHasText path text =
 (
-    on execute do
-    (
-        try ( destroyDialog rltMain ) catch ()
-        createDialog rltMain menu:rltMainMenu
-    )
+    if not (doesFileExist path) do return false
+    local s = openFile path
+    if s == undefined do return false
+    local old = ""
+    while not (eof s) do old += (readLine s) + "\n"
+    close s
+    local a = filterString old " \t\r\n"
+    local b = filterString text " \t\r\n"
+    local same = (a.count == b.count)
+    for i = 1 to a.count while same do same = (a[i] == b[i])
+    same
 )
+
+-- Evaluating a macroScript rewrites its .mcr file even when nothing changed. If
+-- that file is open in the Scripting Editor, every Max start then asks "modified
+-- outside the application. Should it be reloaded?". So the macro is kept as text
+-- and evaluated only when the file is missing or outdated; otherwise Max has
+-- loaded it from usermacros itself.
+fn w3dDefineMacro force:false =
+(
+    local src = "macroScript W3D_Importer\n" + \
+        "    category:\"W3D Tools\"\n" + \
+        "    toolTip:\"W3D Importer\"\n" + \
+        "    buttonText:\"W3D Importer\"\n" + \
+        "(\n" + \
+        "    on execute do\n" + \
+        "    (\n" + \
+        "        try ( destroyDialog rltMain ) catch ()\n" + \
+        "        createDialog rltMain menu:rltMainMenu\n" + \
+        "    )\n" + \
+        ")\n"
+    if force or not (w3dFileHasText ((getDir #userMacros) + "\\W3D Tools-W3D_Importer.mcr") src) do execute src
+)
+w3dDefineMacro()
 
 -- --- menu helpers ----------------------------------------------------------
 -- (use a local for each item; inline (m.getItem i).getTitle() mis-parses)
@@ -6875,6 +6901,11 @@ fn w3dInstallMenu =
     if not (w3dMenuHasItem w3dMenu "W3D Importer") then
     (
         local item = menuMan.createActionItem "W3D_Importer" "W3D Tools" -- macroName, category
+        if item == undefined do
+        (
+            w3dDefineMacro force:true   -- file is there but Max hasn't loaded it yet
+            item = menuMan.createActionItem "W3D_Importer" "W3D Tools"
+        )
         if item == undefined then
             format "*** w3dInstallMenu: createActionItem could not resolve macro W3D_Importer (category 'W3D Tools')\n"
         else
@@ -6913,6 +6944,7 @@ fn w3dInstallStartupLoader =
     body += "-- fileIn loads it in one shared scope, sidestepping the startup scope trap. Safe" + nl
     body += "-- to delete; it is recreated whenever the importer next evaluates." + nl
     body += "try ( fileIn \"" + srcFwd + "\" ) catch ( format \"*** w3dimporter autoload failed: %\\n\" (getCurrentException()) )" + nl
+    if w3dFileHasText dst body do return true
     local fw = createFile dst
     if fw == undefined do ( format "*** w3dInstallStartupLoader: could not write %\n" dst; return false )
     format "%" body to:fw

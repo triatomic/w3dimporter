@@ -116,6 +116,7 @@ Batch mode now asks to save the open scene first, starts from an empty scene, an
 - **Materials** are shared only when colours, mapper arguments, texture flags and shader settings also match. Debug Output reports a surface type lost to sharing.
 - **Models from a `.mix`** find their skeleton when it is in the same archive.
 - **Split by dependencies** no longer stops on vertices attached to the root bone.
+- **No more "modified outside the application" prompt** from the Scripting Editor. The importer rewrote its macro file on every load; now it does so only when the file is missing or outdated.
 
 ### Clean-up
 
