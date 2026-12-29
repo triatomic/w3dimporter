@@ -520,8 +520,8 @@ fn cfDecodeW3DAttrs a =
 	if (bit.and a 0x00000080) != 0 do append parts "Coll:Camera"
 	if (bit.and a 0x00000100) != 0 do append parts "Coll:Vehicle"
 	-- W3DBOX-only attribute bits.
-	if (bit.and a 0x00000001) != 0 do append parts "Box:Aligned"
-	if (bit.and a 0x00000002) != 0 do append parts "Box:Oriented"
+	if (bit.and a 0x00000001) != 0 do append parts "Box:Oriented"
+	if (bit.and a 0x00000002) != 0 do append parts "Box:Aligned"
 	return parts
 )
 

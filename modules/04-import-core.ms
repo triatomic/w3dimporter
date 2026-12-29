@@ -2120,7 +2120,7 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 
 		-- Collision boxes (W3D_CHUNK_BOX). The file stores the centre and HALF the
 		-- size, relative to the bone the HLOD attaches the box to. An aligned box
-		-- (attribute bit 1) follows the bone's position but not its rotation.
+		-- (W3D_BOX_ATTRIBUTE_ALIGNED, 0x2) follows the bone's position but not its rotation.
 		-- Done before the bone conversion below so a box can stand in for its bone.
 		for bx in pickboxes while not _rnBonesOnly do
 		(
@@ -2147,7 +2147,7 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 			else
 			(
 				local pivotTM = boxPivot.transform
-				boxTM = if (bit.and bx.attrs 0x00000001) != 0 then (boxTM * (transMatrix pivotTM.translationpart)) else (boxTM * pivotTM)
+				boxTM = if (bit.and bx.attrs 0x00000002) != 0 then (boxTM * (transMatrix pivotTM.translationpart)) else (boxTM * pivotTM)
 				if (stricmp boxName boxPivot.name) == 0 then
 				(
 					w3dTakeOverPivot gmBox boxPivot boxName

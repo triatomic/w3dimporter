@@ -91,7 +91,8 @@
 		-- boxes: size is stored as half, offset is bone-relative, several per file
 		local p = startF "box.w3d"
 		wHier #(#("ROOTTRANSFORM", -1, [0,0,0], 0), #("BONE", 0, [10,0,0], 90), #("TWIN", 0, [0,20,0], 0))
-		wBox "A.ABOX" 1 [1,2,3] [1,2,3]; wBox "A.OBOX" 2 [1,2,3] [1,2,3]; wBox "A.TWIN" 2 [0,0,0] [1,1,1]
+		-- attributes from w3d_file.h: 1 = oriented, 2 = aligned
+		wBox "A.ABOX" 2 [1,2,3] [1,2,3]; wBox "A.OBOX" 1 [1,2,3] [1,2,3]; wBox "A.TWIN" 1 [0,0,0] [1,1,1]
 		wHlod #(#("A.ABOX", 1), #("A.OBOX", 1), #("A.TWIN", 2))
 		fclose tstF; resetMaxFile #noPrompt; imp p bind:1
 		check "all boxes imported" ($ABOX != undefined and $OBOX != undefined and (classOf $TWIN) == Box)
@@ -100,6 +101,26 @@
 		check "oriented box centre" (near $OBOX.center ([1,2,3] * $BONE.transform))
 		check "box named like its bone replaces it" ((near $TWIN.center [0,20,0]) and (getNodeByName "TWIN" all:true).count == 1)
 		check "box parented" ($ABOX.parent == $BONE)
+		-- export again: max2w3d must write back the numbers that were in the file
+		local back = (getDir #temp) + "\\w3dimporter_test\\box_o.w3d"
+		check "boxes export" (exportFile back #noPrompt selectedOnly:false using:W3DExport)
+		local want = #(#("ABOX", 2, [1,2,3], [1,2,3]), #("OBOX", 1, [1,2,3], [1,2,3]), #("TWIN", 1, [0,0,0], [1,1,1]))
+		local same = 0
+		local fs = fopen back "rb"
+		fseek fs 0 #seek_end; local fsize = ftell fs; fseek fs 0 #seek_set
+		while (ftell fs) < fsize do
+		(
+			local id = ReadLong fs #unsigned
+			local chunkEnd = (::GetChunkSize (ReadLong fs #unsigned)) + (ftell fs)
+			if id == 0x740 do
+			(
+				local bx = ::ReadAABox fs chunkEnd
+				for w in want where (matchPattern bx.boxName pattern:("*." + w[1])) and (bit.and bx.attrs 3) == w[2] and (near bx.centre w[3]) and (near bx.extent w[4]) do same += 1
+			)
+			fseek fs chunkEnd #seek_set
+		)
+		fclose fs
+		check "exported boxes match the original" (same == 3)
 
 		-- two passes, the second without texture; shader state; frame rate
 		p = startF "pass.w3d"
