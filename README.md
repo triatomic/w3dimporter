@@ -12,6 +12,7 @@ Tested on 3ds Max 2023.
 
 - [w3dimporter](#w3dimporter)
   - [Usage](#usage)
+  - [Changelog (v21.14)](#changelog-v2114)
   - [Changelog (v21.13)](#changelog-v2113)
   - [Changelog (v21.12)](#changelog-v2112)
   - [Changelog (v21.11)](#changelog-v2111)
@@ -93,6 +94,36 @@ If a runtime error inside an import leaves the dialog's buttons unresponsive, ty
 `w3dimporter.ms` is now generated from `modules/*.ms` by `build-w3dimporter.ps1`.
 Edit modules, not the output. Install via the drag-drop `dist/w3dimporter.mzp`,
 which adds a **W3D Tools > W3D Importer** menu. See `modules/README.md`.
+
+<details id="changelog-v2114">
+<summary><h2>Changelog (v21.14)</h2></summary>
+
+### Batch import protects your work
+
+Batch mode now asks to save the open scene first, starts from an empty scene, and asks whether to overwrite or skip when a `.max` with the same name exists. Pressing ESC stops the whole batch instead of merging a half-built scene into the next file.
+
+### Import fixes
+
+- **Texture flags no longer stop the import.** Since v21.12, a texture with clamp or publish flags could abort an import with "Call needs function or class" after a fresh 3ds Max start (with **Use W3D Materials** on).
+- **Collision boxes** import at full size (the file stores half), centred correctly, attached to their bone, and all of them instead of only the last.
+- **Import Selected** imports only what you selected. Before, selecting just a proxy imported every mesh, and selecting just a mesh imported every proxy and aggregate.
+- **Scene frame rate** is no longer changed by a texture's animation speed.
+- **Passes without a texture** (vertex colour only) keep their place in the material and no longer make the mesh lose its UVs. If a mesh has several different UV sets, only one is imported and the import notice says so.
+- **Shader settings** (depth test, depth write, gradients, detail blending, custom blends) are copied from the file, so they survive re-export. Needs **Use W3D Materials**.
+- **No Multi-Mat** attaches every piece to the right bone and applies W3D settings and normal/vertex fixes to all of them. Pieces get short names (`HULL`, `HULL_2`).
+- **Repeated mesh names** become `NAME_2` instead of `NAME~01`, which exported as an empty proxy. The Listener reports each rename.
+- **Unlit prelit materials** (`0x23`) are read when a mesh has no vertex-lit version, so lightmapped meshes no longer arrive without a material.
+- **Materials** are shared only when colours, mapper arguments, texture flags and shader settings also match. Debug Output reports a surface type lost to sharing.
+- **Models from a `.mix`** find their skeleton when it is in the same archive.
+- **Split by dependencies** no longer stops on vertices attached to the root bone.
+
+### Clean-up
+
+The Renegade dialog shows real box and dazzle counts, and its always-empty Dazzles panel is gone. The unused "Default W3D Path" preference and the old "Import W3D" macro are removed (uninstall removes the macro file too). `w3di.reload()` works after a fresh start.
+
+`tools/test-import.ps1` imports generated `.w3d` files in a separate headless 3ds Max and checks the result.
+
+</details>
 
 <details id="changelog-v2113">
 <summary><h2>Changelog (v21.13)</h2></summary>

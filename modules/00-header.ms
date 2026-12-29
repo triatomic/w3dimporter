@@ -9,7 +9,11 @@
 -- a version reads this: the rltMain window title (set in its open handler)
 -- and the cfW3DImporter debug banner. Bump it with any non-trivial logic
 -- change so the loaded copy is identifiable from the log.
-global W3DImporterVersion = "v21.13"
+global W3DImporterVersion = "v21.14"
+
+-- Declared before any code that mentions them; see "Forward declarations" below.
+global rltMain
+global rltMainMenu
 
 -- Reload helper: a runtime error inside cfW3DImporter can leave the rollout's
 -- event-handler thread stuck, making every button in the dialog unresponsive.
@@ -44,13 +48,9 @@ global rnPendingFile
 -- the same autoload reason as the names above (readers compile before the
 -- assignment in cfW3DImporter executes).
 global w3dSkippedContent
--- rltMain is defined at ~line 5979, after rltRenegade (~line 4655) whose
--- doImport handler reads rltMain.ckb*.checked. Under scripts/startup/ that
--- read otherwise fails (undefined) and the try/catch around it silently
--- defaults every Advanced-tab option to false — making the imported file
--- appear correct but with all advanced options ignored.
-global rltMain
-
+-- true when the last cfW3DImporter call was stopped with ESC; the batch loop
+-- reads it so an aborted, half-built scene isn't merged into the next file.
+global w3dImportAborted
 -- reference table for adaptive delta motion channels --
 deltaTable = #()
 
@@ -62,18 +62,13 @@ deltaTable = #()
 -- ~30 silent setProperty failures further down.
 global w3dMatlAvailable = undefined
 
--- Duplicate-object name disambiguation.
--- The W3D exporter requires every Max node to have a unique name and aborts
--- with "duplicate names found" otherwise (w3dexport.cpp:2128). Renegade's
--- convention for instanced/placeholder objects is a trailing "~NN": the
--- exporter strips everything from the first '~' onward (CopyW3DName /
--- ProxyExportTaskClass, w3dexport.cpp:9761) and re-references the base name, so
--- "GDI SPAWNER", "GDI SPAWNER~01", "GDI SPAWNER~02" all round-trip back to the
--- single render object "GDI SPAWNER". We keep the first occurrence bare and
--- give each subsequent duplicate ~01, ~02, ... (2-digit minimum, growing).
--- Comparison is case-insensitive because the exporter upper-cases W3D names,
--- and the check is against the live scene so it also avoids colliding with
--- nodes from a previous import in the same session.
+-- Duplicate-name disambiguation for MARKERS (proxies / aggregates).
+-- Renegade's convention for repeated placeholder objects is a trailing "~NN":
+-- the exporter turns any node whose name contains '~' into an HLOD proxy entry
+-- and cuts the name at the '~', so "GDI SPAWNER~01" still refers to
+-- "GDI SPAWNER". Never use this for real geometry -- a mesh with '~' in its
+-- name is exported as an EMPTY proxy. Meshes use w3dUniqueMeshName below.
+-- Case-insensitive because the exporter upper-cases W3D names.
 fn w3dUniqueNodeName baseName =
 (
 	if (getNodeByName baseName exact:true ignoreCase:true) == undefined then baseName
@@ -89,5 +84,36 @@ fn w3dUniqueNodeName baseName =
 		while (getNodeByName result exact:true ignoreCase:true) != undefined
 		result
 	)
+)
+
+-- Same idea for real geometry: "HULL", "HULL_2", "HULL_3"... The base is
+-- trimmed so the result still fits W3D's 15 usable characters; the exporter
+-- cuts longer names, which would make them collide again.
+fn w3dUniqueMeshName baseName =
+(
+	local result = baseName
+	local n = 2
+	while (getNodeByName result exact:true ignoreCase:true) != undefined do
+	(
+		local suffix = "_" + (n as string)
+		local keep = amin baseName.count (15 - suffix.count)
+		result = (substring baseName 1 keep) + suffix
+		n += 1
+	)
+	result
+)
+
+-- Make `obj` stand in for `pivot`: same place in the hierarchy, same children,
+-- same name. Used when a W3D mesh or box shares its bone's name -- on export
+-- one node then is both the bone and the geometry.
+fn w3dTakeOverPivot obj pivot cleanName =
+(
+	obj.parent = pivot.parent
+	obj.rotation = pivot.rotation  -- rotation before pos: setting it moves the node
+	obj.pos = pivot.pos
+	for c = pivot.children.count to 1 by -1 do
+		if pivot.children[c] != undefined do pivot.children[c].parent = obj
+	delete pivot                   -- frees the name first
+	obj.name = cleanName
 )
 

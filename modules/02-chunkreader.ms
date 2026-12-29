@@ -126,7 +126,7 @@ fn ReadAnimationHeader fstream =
 	animName = ReadFixedString fstream
 	skelName = ReadFixedString fstream
 	frameCount = ReadLong fstream #unsigned
-	frameRate = ReadLong fstream #unsigned
+	local frameRate = ReadLong fstream -- `local` is required: frameRate is Max's own scene setting #unsigned
 	result = AnimationHeader version animName skelName frameCount frameRate
 	--return result
 )
@@ -137,7 +137,7 @@ fn ReadCompressedAnimationHeader fstream =
 	animName = ReadFixedString fstream
 	skelName = ReadFixedString fstream
 	frameCount = ReadLong fstream #unsigned
-	frameRate = ReadShort fstream #unsigned
+	local frameRate = ReadShort fstream #unsigned
 	flavour = ReadShort fstream #unsigned
 	result = CompressedAnimationHeader version animName skelName frameCount frameRate flavour
 	--return result
@@ -724,7 +724,7 @@ fn ReadMeshTextureInfo fstream=
 	attrs = ReadShort fstream #unsigned
 	animType = ReadShort fstream #unsigned
 	frameCount = ReadLong fstream #unsigned
-	frameRate = ReadFloat fstream
+	local frameRate = ReadFloat fstream
 	result = W3dMeshTextureInfo attrs animType frameCount frameRate
 )
 
@@ -901,10 +901,29 @@ fn ReadMeshMaterialPass fstream chunkEnd=
 	result = W3dMeshMaterialPass vmIds shaderIds txStage txStages dcg
 )
 
+-- True when a chunk with id `wanted` starts somewhere in [fromPos, chunkEnd).
+-- Leaves the stream position untouched.
+fn w3dHasChunkAhead fstream fromPos chunkEnd wanted =
+(
+	local back = ftell fstream
+	local found = false
+	fseek fstream fromPos #seek_set
+	while not found and (ftell fstream) < chunkEnd do
+	(
+		local id = ReadLong fstream #unsigned
+		local size = GetChunkSize(ReadLong fstream #unsigned)
+		found = (id == wanted)
+		fseek fstream size #seek_cur
+	)
+	fseek fstream back #seek_set
+	found
+)
+
 fn ReadMesh fstream chunkEnd =
 (
 	--bitchannels = #()
 	matlPasses = #()
+	local sawVertexPrelit = false
 	userText = undefined	-- reset per mesh: an absent 0x0C must not inherit the previous mesh's note
 	while (ftell fstream < chunkEnd) do
 	(
@@ -946,7 +965,15 @@ fn ReadMesh fstream chunkEnd =
 			(
 				shadeIds = ReadLongArray fstream subChunkEnd
 			)
-			--0x00000023:	--W3D_CHUNK_PRELIT_UNLIT	// optional unlit material chunk wrapper
+			-- PRELIT_UNLIT wraps the same plain material chunks as PRELIT_VERTEX.
+			-- The engines fall back to it when no better version exists, so read
+			-- it only when the mesh has no vertex-lit version; reading both would
+			-- double the passes.
+			0x00000023:	--W3D_CHUNK_PRELIT_UNLIT
+			(
+				if sawVertexPrelit or (w3dHasChunkAhead fstream subChunkEnd chunkEnd 0x00000024) do
+					fseek fstream chunkSize #seek_cur
+			)
 			-- // renegade part of the code
 			-- W3D_CHUNK_PRELIT_VERTEX (0x24) wraps the same MATERIAL_INFO/SHADERS/
 			-- VERTEX_MATERIALS/TEXTURES/MATERIAL_PASS chunks a non-prelit mesh has at
@@ -954,7 +981,7 @@ fn ReadMesh fstream chunkEnd =
 			-- iteration reads the inner chunks. Without this, prelit meshes (Renegade
 			-- terrain in particular) fall through to the default arm and skip the
 			-- entire material block.
-			0x00000024: ()  -- W3D_CHUNK_PRELIT_VERTEX: descend (no-op; do not advance)
+			0x00000024: ( sawVertexPrelit = true )  -- W3D_CHUNK_PRELIT_VERTEX: descend (no-op; do not advance)
 			-- Lightmap prelit variants are still skipped (real handling needs
 			-- lightmap textures + secondary UVs, not a wrapper descend) -- but
 			-- record the skip so the import summary surfaces the loss. Both
@@ -1006,6 +1033,12 @@ fn ReadMesh fstream chunkEnd =
 		--print ("end: " + bit.intAsHex chunkEnd)
 		------ debug end ------
 	)
+	-- matlPass is the pass the single-pass code paths use. A trailing pass without
+	-- a texture (vertex colour only) can't supply texture ids or UVs, so prefer
+	-- the first textured pass over it.
+	if matlPass != undefined and matlPass.textureStage == undefined do
+		for mp in matlPasses while matlPass.textureStage == undefined do
+			if mp.textureStage != undefined do matlPass = mp
 	result = W3dMesh header verts normals vertInfs faces shadeIds matlheader shaders vertMatls textures matlPass matlPasses userText
 	--return result
 )
@@ -1190,12 +1223,14 @@ rollout rltDepStackController "Dependencies" width:200 height:120
 --utility w3dimport "Coolfile W3D Importer"
 -- rnSelection: optional struct passed by the Renegade dialog for filtered imports.
 -- undefined = import everything (normal path). When set, only items whose names
--- appear in the respective arrays are built. Empty array within the struct = import all of that category.
+-- appear in the respective arrays are built. An empty array means "all of that
+-- category", unless selectedOnly is set: then it means "none".
 struct RenegadeSelection
 (
 	meshes,       -- array of mesh names to import; empty = all
 	proxies,      -- array of proxy names to import; empty = all
 	aggregates,   -- array of aggregate names to import; empty = all
+	selectedOnly = false, -- true = "Import Selected": empty lists import nothing
 	importAnim  = true,   -- false = skip animation keyframes
 	importBones = true,   -- false = skip hierarchy/bone creation
 	bonesOnly   = false,  -- true = skip mesh geometry, build bones only

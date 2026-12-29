@@ -45,7 +45,7 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 	global hier = undefined
 	global meshes = #()
 	global hlodSet = undefined
-	global pickbox = undefined
+	global pickboxes = #()
 
 	-- Skipped-content collector (v21.12): reset per import; chunk readers and
 	-- the top-level dispatch below append human-readable notes for data both
@@ -53,6 +53,7 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 	-- adaptive-delta anim, ...). A deduplicated summary prints at the end of
 	-- the import so losses are visible instead of silent.
 	global w3dSkippedContent = #()
+	::w3dImportAborted = false
 
 	global gmPivots = #()
 	global gmMeshes = #()
@@ -200,7 +201,7 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 				)
 
 				0x00000740:	--W3D_CHUNK_BOX	// defines an collision box render object (W3dBoxStruct)
-				( pickbox = ReadAABox fstream chunkEnd )
+				( append pickboxes (ReadAABox fstream chunkEnd) )
 
 				--0x00000741:	--W3D_CHUNK_SPHERE
 				--0x00000742:	--W3D_CHUNK_RING
@@ -686,7 +687,7 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 		)
 
 		-- // renegade part of the code
-		-- Per-import material cache, keyed by composite (vmName + texFile + blendMode).
+		-- Per-import material cache, keyed by w3dMaterialKey (surface type is left out on purpose).
 		-- Decoupled from sceneMaterials/mat.name on purpose: mat.name stays set to vmName
 		-- so re-export through max2w3d.dle preserves the original W3D vertex-material
 		-- name (composite mat.names leaked into the .w3d output and broke the in-game
@@ -694,10 +695,14 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 		-- dotNet dependency.
 		local _matCacheKeys = #()
 		local _matCacheVals = #()
+		local _matCacheSurf = #()  -- surface type each cached material was built with
 
 		-- ESC interrupt: user can press ESC to abort the build between meshes.
 		-- Partial work is kept in the scene; user can manually clean up.
 		local _rnAborted = false
+
+		-- gmSplit[i] = the extra nodes when No Multi-Mat split mesh i (piece 1 is gmMeshes[i])
+		local gmSplit = #()
 
 		-- create meshes (skipped entirely when bonesOnly is set)
 		for i = 1 to meshes.count do
@@ -713,7 +718,7 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 			local _rnMeshFullName = meshes[i].header.containerName + "." + meshes[i].header.meshName
 
 			-- renegade selection filter: skip meshes not in the selected list
-			if rnSelection != undefined and rnSelection.meshes.count > 0 do
+			if rnSelection != undefined and (rnSelection.selectedOnly or rnSelection.meshes.count > 0) do
 			(
 				if findItem rnSelection.meshes _rnMeshFullName == 0 do continue
 			)
@@ -744,10 +749,11 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 			)
 
 			-- create a mesh
-			gmMeshes[i] = mesh name:(w3dUniqueNodeName meshes[i].header.meshName) vertices:gmVerts faces:gmFaces
+			gmMeshes[i] = mesh name:(w3dUniqueMeshName meshes[i].header.meshName) vertices:gmVerts faces:gmFaces
 			-- Set by the No Multi-Mat splitter when it replaces gmMeshes[i] with a split node;
 			-- guards the post-material UV/normal loops that assume the original mesh size.
 			local noMultiMatHandled = false
+			local twoStageHandled = false  -- set once a multi-stage / multi-pass material was built
 
 			-- create a new material or apply an exist one and
 			if (meshes[i].vertMatls != undefined) and (meshes[i].vertMatls.count > 0) then
@@ -819,28 +825,7 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 						if (sh.alphaTest != 0) or (sh.destBlend == 4) or (sh.destBlend == 5) or (sh.srcBlend == 2) or (sh.srcBlend == 3) do meshAlpha = true
 						if (sh.srcBlend == 1) and (sh.destBlend == 1) do meshAdditive = true
 
-						-- Derive the W3DMaterial blendmode from this shader.
-						-- IMPORTANT: alphaTest is orthogonal to blend mode in W3D, so it must be
-						-- checked BEFORE the opaque/add/etc. blend patterns. The AlphaTest preset
-						-- has the same src/dst as Opaque (ONE/ZERO) and only differs by alphaTest.
-						local thisBm = -1
-						if (sh.srcBlend == 2) and (sh.destBlend == 5) then thisBm = (if sh.alphaTest != 0 then 7 else 5) -- AlphaTestAndBlend / AlphaBlend
-						else if sh.alphaTest != 0 then thisBm = 6   -- AlphaTest (any blend, but typically ONE/ZERO)
-						else if (sh.srcBlend == 1) and (sh.destBlend == 0) then thisBm = 0   -- Opaque
-						else if (sh.srcBlend == 1) and (sh.destBlend == 1) then thisBm = 1   -- Add
-						else if (sh.srcBlend == 0) and (sh.destBlend == 2) then thisBm = 2   -- Multiply
-						else if (sh.srcBlend == 1) and (sh.destBlend == 2) then thisBm = 3   -- MultiplyAndAdd
-						else if (sh.srcBlend == 1) and (sh.destBlend == 3) then thisBm = 4   -- Screen
-						else thisBm = 8   -- Custom (unrecognised src/dst combo)
-
-						-- Promote the mesh's blend mode toward the most expressive shader.
-						-- Order of promotion: Opaque < Custom < AlphaTest < AlphaBlend < AlphaTestAndBlend < Screen < MultiplyAndAdd < Multiply < Add
-						-- (Add wins because it's the strongest visual override; this matches the precedence used elsewhere.)
-						if thisBm == 1 then meshBlendMode = 1
-						else if (meshBlendMode != 1) and (thisBm == 7) then meshBlendMode = 7
-						else if (meshBlendMode != 1) and (meshBlendMode != 7) and (thisBm == 5) then meshBlendMode = 5
-						else if (meshBlendMode != 1) and (meshBlendMode != 7) and (meshBlendMode != 5) and (thisBm == 6) then meshBlendMode = 6
-						else if (meshBlendMode == 0) and (thisBm > 0) then meshBlendMode = thisBm
+						meshBlendMode = if s == 1 then (w3dShaderBlendMode sh) else (w3dStrongerBlendMode meshBlendMode (w3dShaderBlendMode sh))
 					)
 				)
 
@@ -910,15 +895,7 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 						for s = 1 to meshes[i].shaders.count do
 						(
 							sh = meshes[i].shaders[s]
-							-- per-shader literal label inferred from src/dst blend (alphaTest checked first)
-							local blendLabel = "Custom"
-							if (sh.srcBlend == 2) and (sh.destBlend == 5) then blendLabel = (if sh.alphaTest != 0 then "AlphaTestAndBlend" else "AlphaBlend")
-							else if sh.alphaTest != 0 then blendLabel = "AlphaTest"
-							else if (sh.srcBlend == 1) and (sh.destBlend == 0) then blendLabel = "Opaque"
-							else if (sh.srcBlend == 1) and (sh.destBlend == 1) then blendLabel = "Add"
-							else if (sh.srcBlend == 0) and (sh.destBlend == 2) then blendLabel = "Multiply"
-							else if (sh.srcBlend == 1) and (sh.destBlend == 2) then blendLabel = "MultiplyAndAdd"
-							else if (sh.srcBlend == 1) and (sh.destBlend == 3) then blendLabel = "Screen"
+							local blendLabel = w3dBlendModeLabel (w3dShaderBlendMode sh)
 							format "    shader[%]: srcBlend=%, destBlend=%, alphaTest=%, WriteZBuffer=%  -> alpha=%, additive=%, blendMode=%\n" s sh.srcBlend sh.destBlend sh.alphaTest sh.depthMask (shaderUsesAlphaW3D sh) (shaderIsAdditiveW3D sh) blendLabel
 						)
 					)
@@ -963,20 +940,7 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 					format "  meshIsAlphaTest = %\n" meshAlphaTest
 					format "  meshIsAdditive = %\n" meshAdditive
 					-- final W3DMaterial blendmode that buildW3DMatl will set
-					local pickedLabel = "Opaque"
-					case meshBlendMode of
-					(
-						0: pickedLabel = "Opaque"
-						1: pickedLabel = "Add"
-						2: pickedLabel = "Multiply"
-						3: pickedLabel = "MultiplyAndAdd"
-						4: pickedLabel = "Screen"
-						5: pickedLabel = "AlphaBlend"
-						6: pickedLabel = "AlphaTest"
-						7: pickedLabel = "AlphaTestAndBlend"
-						8: pickedLabel = "Custom"
-					)
-					format "  W3DMaterial blendmode -> % (%)\n" meshBlendMode pickedLabel
+					format "  W3DMaterial blendmode -> % (%)\n" meshBlendMode (w3dBlendModeLabel meshBlendMode)
 				)
 				------ end debug ------
 
@@ -1027,16 +991,7 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 						else
 							sxSel = shIds[1] + 1
 						if sxSel < 1 or sxSel > mesh.shaders.count do return fallback
-						local sh = mesh.shaders[sxSel]
-						-- alphaTest must be checked before opaque/add patterns (see comment in rollup).
-						if (sh.srcBlend == 2) and (sh.destBlend == 5) do return (if sh.alphaTest != 0 then 7 else 5)
-						if sh.alphaTest != 0 do return 6
-						if (sh.srcBlend == 1) and (sh.destBlend == 0) do return 0
-						if (sh.srcBlend == 1) and (sh.destBlend == 1) do return 1
-						if (sh.srcBlend == 0) and (sh.destBlend == 2) do return 2
-						if (sh.srcBlend == 1) and (sh.destBlend == 2) do return 3
-						if (sh.srcBlend == 1) and (sh.destBlend == 3) do return 4
-						return 8
+						return (w3dShaderBlendMode mesh.shaders[sxSel])
 					)
 
 					-- No per-face txIds: assume sub i uses shader i (best-effort).
@@ -1045,15 +1000,7 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 						if subIx < 1 or subIx > shIds.count do return fallback
 						local sx2 = shIds[subIx] + 1
 						if sx2 < 1 or sx2 > mesh.shaders.count do return fallback
-						local sh2 = mesh.shaders[sx2]
-						if (sh2.srcBlend == 2) and (sh2.destBlend == 5) do return (if sh2.alphaTest != 0 then 7 else 5)
-						if sh2.alphaTest != 0 do return 6
-						if (sh2.srcBlend == 1) and (sh2.destBlend == 0) do return 0
-						if (sh2.srcBlend == 1) and (sh2.destBlend == 1) do return 1
-						if (sh2.srcBlend == 0) and (sh2.destBlend == 2) do return 2
-						if (sh2.srcBlend == 1) and (sh2.destBlend == 2) do return 3
-						if (sh2.srcBlend == 1) and (sh2.destBlend == 3) do return 4
-						return 8
+						return (w3dShaderBlendMode mesh.shaders[sx2])
 					)
 
 					-- Per-face txIds + per-face shaderIds: walk faces, collect blend modes used by any face whose
@@ -1067,22 +1014,8 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 						if txIds[f] != target do continue
 						local sx3 = shIds[f] + 1
 						if sx3 < 1 or sx3 > mesh.shaders.count do continue
-						local sh3 = mesh.shaders[sx3]
-						local bm = 8
-						if (sh3.srcBlend == 2) and (sh3.destBlend == 5) then bm = (if sh3.alphaTest != 0 then 7 else 5)
-						else if sh3.alphaTest != 0 then bm = 6
-						else if (sh3.srcBlend == 1) and (sh3.destBlend == 0) then bm = 0
-						else if (sh3.srcBlend == 1) and (sh3.destBlend == 1) then bm = 1
-						else if (sh3.srcBlend == 0) and (sh3.destBlend == 2) then bm = 2
-						else if (sh3.srcBlend == 1) and (sh3.destBlend == 2) then bm = 3
-						else if (sh3.srcBlend == 1) and (sh3.destBlend == 3) then bm = 4
-
-						if picked == -1 then picked = bm
-						else if bm == 1 then picked = 1
-						else if (picked != 1) and (bm == 7) then picked = 7
-						else if (picked != 1) and (picked != 7) and (bm == 5) then picked = 5
-						else if (picked != 1) and (picked != 7) and (picked != 5) and (bm == 6) then picked = 6
-						else if (picked == 0) and (bm > 0) then picked = bm
+						local bm = w3dShaderBlendMode mesh.shaders[sx3]
+						picked = if picked == -1 then bm else (w3dStrongerBlendMode picked bm)
 					)
 					if picked == -1 do return fallback
 					return picked
@@ -1099,7 +1032,7 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 				-- textures[2] (e.g. SHIELDS: noise + gradient via LinearOffset on both stages).
 				-- Without this detection the importer would split it into a multi-material,
 				-- which is wrong because the engine never renders these as separate sub-materials.
-				local twoStageHandled = false
+				twoStageHandled = false
 				if useW3DMatl and (numTextures == 2) and (meshes[i].vertMatls.count == 1) and (meshes[i].shaders != undefined) and (meshes[i].shaders.count == 1) do
 				(
 					local tsVm = meshes[i].vertMatls[1]
@@ -1113,7 +1046,7 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 						-- types/args from the vertex material; we just append stage 1's texture.
 						local tex0 = meshes[i].textures[1].txFileName
 						local tex1 = meshes[i].textures[2].txFileName
-						local tsMatl = buildW3DMatl meshes[i].header.meshName tsVm tex0 meshBlendMode ::w3dMatlAvailable surfaceType:_rnSurfType txInfo:meshes[i].textures[1].txInfo
+						local tsMatl = buildW3DMatl meshes[i].header.meshName tsVm tex0 meshBlendMode ::w3dMatlAvailable surfaceType:_rnSurfType txInfo:meshes[i].textures[1].txInfo srcShader:meshes[i].shaders[1]
 						if tsMatl != undefined do
 						(
 							try ( setProperty tsMatl #stage1texenabled true ) catch ()
@@ -1193,20 +1126,6 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 					)
 					if passUniform and passTxIxStages.count == nPasses do
 					(
-						-- classify shader -> blendMode
-						fn _tpClassify sh =
-						(
-							if sh == undefined do return 0
-							if (sh.srcBlend == 2) and (sh.destBlend == 5) do return (if sh.alphaTest != 0 then 7 else 5)
-							if sh.alphaTest != 0 do return 6
-							if (sh.srcBlend == 1) and (sh.destBlend == 0) do return 0
-							if (sh.srcBlend == 1) and (sh.destBlend == 1) do return 1
-							if (sh.srcBlend == 0) and (sh.destBlend == 2) do return 2
-							if (sh.srcBlend == 1) and (sh.destBlend == 2) do return 3
-							if (sh.srcBlend == 1) and (sh.destBlend == 3) do return 4
-							return 8
-						)
-
 						-- Resolve per-pass (vm, tex0, tex1, blendMode) up-front. Used by both the
 						-- single-W3DMaterial-with-N-passes path (preferred) and the legacy
 						-- multi-sub fallback path.
@@ -1216,6 +1135,8 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 						local mpTx0i = #()  -- per-pass stage-0 TEXTURE_INFO (clamp flags etc; v21.12)
 						local mpTx1i = #()  -- per-pass stage-1 TEXTURE_INFO
 						local mpBms = #()
+						local mpShaders = #()
+						local mpAllTextured = true  -- false when a pass is vertex colour only
 						local mpResolved = true
 						for p = 1 to nPasses while mpResolved do
 						(
@@ -1224,21 +1145,25 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 							local shIx = passShIx[p]
 							if vmIx < 1 or vmIx > meshes[i].vertMatls.count do ( mpResolved = false; exit )
 							if shIx < 1 or shIx > meshes[i].shaders.count do ( mpResolved = false; exit )
-							if (stageTxIxs == undefined) or (stageTxIxs.count == 0) do ( mpResolved = false; exit )
 							local stagesOk = true
 							for s = 1 to stageTxIxs.count while stagesOk do
-							( if (stageTxIxs[s] < 1) or (stageTxIxs[s] > meshes[i].textures.count) do stagesOk = false )
+							( if (stageTxIxs[s] < 1) or (stageTxIxs[s] > numTextures) do stagesOk = false )
 							if not stagesOk do ( mpResolved = false; exit )
 							append mpVms meshes[i].vertMatls[vmIx]
-							append mpTex0 meshes[i].textures[stageTxIxs[1]].txFileName
-							append mpTx0i meshes[i].textures[stageTxIxs[1]].txInfo
+							if stageTxIxs.count >= 1 then
+							(
+								append mpTex0 meshes[i].textures[stageTxIxs[1]].txFileName
+								append mpTx0i meshes[i].textures[stageTxIxs[1]].txInfo
+							)
+							else ( append mpTex0 ""; append mpTx0i undefined; mpAllTextured = false )
 							if stageTxIxs.count >= 2 then
 							(
 								append mpTex1 meshes[i].textures[stageTxIxs[2]].txFileName
 								append mpTx1i meshes[i].textures[stageTxIxs[2]].txInfo
 							)
 							else ( append mpTex1 ""; append mpTx1i undefined )
-							append mpBms (_tpClassify meshes[i].shaders[shIx])
+							append mpBms (w3dShaderBlendMode meshes[i].shaders[shIx])
+							append mpShaders meshes[i].shaders[shIx]
 						)
 
 						-- Preferred path: build a SINGLE W3DMaterial with N native passes via the
@@ -1248,7 +1173,7 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 						local singleMatlBuilt = false
 						if useW3DMatl and mpResolved do
 						(
-							local mpW3D = buildMultiPassW3DMatl meshes[i].header.meshName mpVms mpTex0 mpTex1 mpBms ::w3dMatlAvailable surfaceType:_rnSurfType txInfoList:mpTx0i txInfo1List:mpTx1i
+							local mpW3D = buildMultiPassW3DMatl meshes[i].header.meshName mpVms mpTex0 mpTex1 mpBms ::w3dMatlAvailable surfaceType:_rnSurfType txInfoList:mpTx0i txInfo1List:mpTx1i shaderList:mpShaders
 							if mpW3D != undefined do
 							(
 								gmMeshes[i].material = mpW3D
@@ -1280,7 +1205,7 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 						local bms = #()
 						local texFiles = #()		-- stage 0 file per pass (used for diagnostics + std-mat fallback)
 						local tex1Files = #()		-- stage 1 file per pass (or "" if absent)
-						local allBuilt = (not singleMatlBuilt) and mpResolved
+						local allBuilt = (not singleMatlBuilt) and mpResolved and mpAllTextured
 						for p = 1 to nPasses while allBuilt do
 						(
 							local vmIx = passVmIx[p]
@@ -1290,12 +1215,12 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 							local pTex = meshes[i].textures[stageTxIxs[1]].txFileName	-- stage 0
 							local pTex1 = ""
 							if stageTxIxs.count >= 2 do pTex1 = meshes[i].textures[stageTxIxs[2]].txFileName
-							local pBm = _tpClassify meshes[i].shaders[shIx]
+							local pBm = w3dShaderBlendMode meshes[i].shaders[shIx]
 							local pName = pVm.vmName + "_pass" + (p as string)
 							local pSub = undefined
 							if useW3DMatl then
 							(
-								pSub = buildW3DMatl pName pVm pTex pBm ::w3dMatlAvailable surfaceType:_rnSurfType txInfo:meshes[i].textures[stageTxIxs[1]].txInfo
+								pSub = buildW3DMatl pName pVm pTex pBm ::w3dMatlAvailable surfaceType:_rnSurfType txInfo:meshes[i].textures[stageTxIxs[1]].txInfo srcShader:meshes[i].shaders[shIx]
 								-- wire stage 1 texture if this pass uses two texture stages
 								if (pSub != undefined) and (pTex1 != "") do
 								(
@@ -1433,8 +1358,9 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 							if pp.textureStage != undefined then ( stages2 = #(pp.textureStage) ) else ( stages2 = #() )
 						)
 						-- only handle 1 texture stage per pass in this branch (stage1 not supported here yet)
-						if stages2.count != 1 do ( mxOk = false; exit )
-						local stg2 = stages2[1]
+						-- (no stage at all = a vertex-colour-only pass: texture index 0)
+						if stages2.count > 1 do ( mxOk = false; exit )
+						local stg2 = if stages2.count == 1 then stages2[1] else (W3dMeshTextureStage #(-1) undefined)
 						if stg2 == undefined or stg2.txIds == undefined or stg2.txIds.count == 0 do ( mxOk = false; exit )
 						-- build per-face texture-index array (1-based). Short-form (count==1) means uniform.
 						local faceTex = #()
@@ -1454,7 +1380,7 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 						-- validate every per-face index is in range
 						local rangeOk = true
 						for f = 1 to nFaces2 while rangeOk do
-						( if (faceTex[f] < 1) or (faceTex[f] > meshes[i].textures.count) do rangeOk = false )
+						( if (faceTex[f] < 0) or (faceTex[f] == 0 and stages2.count == 1) or (faceTex[f] > numTextures) do rangeOk = false )
 						if not rangeOk do ( mxOk = false; exit )
 						-- validate vm/shader range
 						local vmIxC = vIds[1] + 1
@@ -1499,23 +1425,8 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 						if debugOutput do format "  [mxBranch] bucketKeys.count=%\n" bucketKeys.count
 						if bucketKeys.count >= 2 do
 						(
-							-- shader -> blendmode classifier (inlined; MAXScript disallows local fn cross-refs)
-							local mxBms = #()
-							for p = 1 to nPasses2 do
-							(
-								local sh = meshes[i].shaders[mxShIx[p]]
-								local bm = 0
-								if sh == undefined then bm = 0
-								else if (sh.srcBlend == 2) and (sh.destBlend == 5) then bm = (if sh.alphaTest != 0 then 7 else 5)
-								else if sh.alphaTest != 0 then bm = 6
-								else if (sh.srcBlend == 1) and (sh.destBlend == 0) then bm = 0
-								else if (sh.srcBlend == 1) and (sh.destBlend == 1) then bm = 1
-								else if (sh.srcBlend == 0) and (sh.destBlend == 2) then bm = 2
-								else if (sh.srcBlend == 1) and (sh.destBlend == 2) then bm = 3
-								else if (sh.srcBlend == 1) and (sh.destBlend == 3) then bm = 4
-								else bm = 8
-								append mxBms bm
-							)
+							local mxShaders = for p = 1 to nPasses2 collect meshes[i].shaders[mxShIx[p]]
+							local mxBms = for sh in mxShaders collect (w3dShaderBlendMode sh)
 							-- build one multi-pass W3DMaterial per bucket
 							local mxSubs = #()
 							local mxSubsOk = true
@@ -1531,13 +1442,13 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 								for p = 1 to nPasses2 do
 								(
 									append bVms meshes[i].vertMatls[mxVmIx[p]]
-									append bTex0 meshes[i].textures[ixs[p]].txFileName
-									append bTx0i meshes[i].textures[ixs[p]].txInfo -- stage-0 TEXTURE_INFO (v21.12)
+									append bTex0 (if ixs[p] == 0 then "" else meshes[i].textures[ixs[p]].txFileName)
+									append bTx0i (if ixs[p] == 0 then undefined else meshes[i].textures[ixs[p]].txInfo) -- stage-0 TEXTURE_INFO (v21.12)
 									append bTex1 ""
 									append bBms mxBms[p]
 								)
 								local subName = meshes[i].header.meshName + "_bucket" + (b as string)
-								local sub = buildMultiPassW3DMatl subName bVms bTex0 bTex1 bBms ::w3dMatlAvailable surfaceType:_rnSurfType txInfoList:bTx0i
+								local sub = buildMultiPassW3DMatl subName bVms bTex0 bTex1 bBms ::w3dMatlAvailable surfaceType:_rnSurfType txInfoList:bTx0i shaderList:mxShaders
 								if sub == undefined do ( mxSubsOk = false; exit )
 								append mxSubs sub
 							)
@@ -1563,7 +1474,7 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 										local ixs = bucketIxPerPass[b]
 										format "       bucket[%]: " b
 										for p = 1 to nPasses2 do
-										( format "pass%-tex=% (bm=%) " p meshes[i].textures[ixs[p]].txFileName mxBms[p] )
+										( format "pass%-tex=% (bm=%) " p (if ixs[p] == 0 then "none" else meshes[i].textures[ixs[p]].txFileName) mxBms[p] )
 										format "\n"
 									)
 								)
@@ -1595,22 +1506,9 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 							local subBlendMode = pickBlendModeForSub meshes[i] m meshBlendMode
 							if debugOutput do
 							(
-								local subBmLabel = "Opaque"
-								case subBlendMode of
-								(
-									0: subBmLabel = "Opaque"
-									1: subBmLabel = "Add"
-									2: subBmLabel = "Multiply"
-									3: subBmLabel = "MultiplyAndAdd"
-									4: subBmLabel = "Screen"
-									5: subBmLabel = "AlphaBlend"
-									6: subBmLabel = "AlphaTest"
-									7: subBmLabel = "AlphaTestAndBlend"
-									8: subBmLabel = "Custom"
-								)
-								format "  -> sub[%] tex=% picked blendmode=% (%)\n" m meshes[i].textures[m].txFileName subBlendMode subBmLabel
+								format "  -> sub[%] tex=% picked blendmode=% (%)\n" m meshes[i].textures[m].txFileName subBlendMode (w3dBlendModeLabel subBlendMode)
 							)
-							subMatl = buildW3DMatl subName curVm meshes[i].textures[m].txFileName subBlendMode ::w3dMatlAvailable surfaceType:_rnSurfType txInfo:meshes[i].textures[m].txInfo
+							subMatl = buildW3DMatl subName curVm meshes[i].textures[m].txFileName subBlendMode ::w3dMatlAvailable surfaceType:_rnSurfType txInfo:meshes[i].textures[m].txInfo srcShader:(w3dShaderForBlendMode meshes[i].shaders subBlendMode)
 						)
 
 						if subMatl == undefined then
@@ -1664,19 +1562,7 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 							)
 							if debugOutput do
 							(
-								local sbLabel = "Opaque"
-								case subBlendModeS of
-								(
-									1: sbLabel = "Add"
-									2: sbLabel = "Multiply"
-									3: sbLabel = "MultiplyAndAdd"
-									4: sbLabel = "Screen"
-									5: sbLabel = "AlphaBlend"
-									6: sbLabel = "AlphaTest"
-									7: sbLabel = "AlphaTestAndBlend"
-									8: sbLabel = "Custom"
-								)
-								format "  -> std sub[%] tex=% blendmode=% (%) alpha=% additive=%\n" m meshes[i].textures[m].txFileName subBlendModeS sbLabel subAlpha subAdditive
+								format "  -> std sub[%] tex=% blendmode=% (%) alpha=% additive=%\n" m meshes[i].textures[m].txFileName subBlendModeS (w3dBlendModeLabel subBlendModeS) subAlpha subAdditive
 							)
 						)
 
@@ -1761,6 +1647,7 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 							if matIdList2.count > 1 then
 							(
 								local origName = gmMeshes[i].name
+								gmMeshes[i].name = "w3d_split_source"  -- free the name for piece 1
 								local origParent = gmMeshes[i].parent
 								local origTransform = gmMeshes[i].transform
 								local createdNames = #()
@@ -1769,7 +1656,7 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 								for k = 1 to matIdList2.count do
 								(
 									local mid = matIdList2[k]
-									local newName = origName + " [matID " + (mid as string) + "]"
+									local newName = w3dUniqueMeshName meshes[i].header.meshName
 									local bucketFaces = matIdBuckets[k]
 
 									-- Collect this bucket's face vertex-index triples (1-based) and
@@ -1862,10 +1749,12 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 								-- created node as the representative.
 								if createdNodes.count > 0 then
 								(
-									try ( delete gmMeshes[i] ) catch ()
+									delete gmMeshes[i]
 									gmMeshes[i] = createdNodes[1]
 									noMultiMatHandled = true
+									gmSplit[i] = for k = 2 to createdNodes.count collect createdNodes[k]
 								)
+								else gmMeshes[i].name = origName
 
 								if debugOutput do
 									format "  -> No Multi-Mat: split [%] into % mesh(es): %\n" origName createdNames.count createdNames
@@ -1892,14 +1781,15 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 					-- Decouple cache key from display name. mat.name stays = vmName so
 					-- re-export preserves the original W3D vertex-material label
 					-- (max2w3d.dle writes mat.name straight into the output .w3d).
-					-- Lookup key composes vmName + stage-0 texFile + blendMode so
-					-- distinct (texture, blend) tuples that share a vmName don't collide
-					-- in the cache. Renegade assets reuse vmNames like "silo_top",
-					-- "Material #28" across meshes pointing at different textures.
 					local _matCacheTex = ""
+					local _matTxInfo = undefined
+					local _matShader = w3dShaderForBlendMode meshes[i].shaders meshBlendMode
 					if (meshes[i].textures != undefined) and (meshes[i].textures.count > 0) and (meshes[i].textures[1] != undefined) and (meshes[i].textures[1].txFileName != undefined) do
+					(
 						_matCacheTex = meshes[i].textures[1].txFileName
-					local _matCacheKey = matlName + "|" + _matCacheTex + "|bm" + (meshBlendMode as string)
+						_matTxInfo = meshes[i].textures[1].txInfo
+					)
+					local _matCacheKey = w3dMaterialKey meshes[i].vertMatls[1] _matCacheTex meshBlendMode _matShader _matTxInfo
 					local _matCacheHit = findItem _matCacheKeys _matCacheKey
 
 					if userSeparateMaterial or (_matCacheHit == 0) then
@@ -1907,10 +1797,7 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 						-- Try W3D Tools material first when requested
 						if useW3DMatl do
 						(
-							local texFile = ""
-							if (meshes[i].textures != undefined) and (meshes[i].textures.count > 0) do
-							( texFile = meshes[i].textures[1].txFileName )
-							gmMatl = buildW3DMatl matlName meshes[i].vertMatls[1] texFile meshBlendMode ::w3dMatlAvailable surfaceType:_rnSurfType txInfo:(if (meshes[i].textures != undefined) and (meshes[i].textures.count > 0) then meshes[i].textures[1].txInfo else undefined)
+							gmMatl = buildW3DMatl matlName meshes[i].vertMatls[1] _matCacheTex meshBlendMode ::w3dMatlAvailable surfaceType:_rnSurfType txInfo:_matTxInfo srcShader:_matShader
 						)
 
 						if gmMatl != undefined then
@@ -1919,6 +1806,7 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 							-- // renegade part of the code
 							append _matCacheKeys _matCacheKey
 							append _matCacheVals gmMatl
+							append _matCacheSurf _rnSurfType
 						)
 						else
 						(
@@ -1967,12 +1855,15 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 						-- // renegade part of the code
 						append _matCacheKeys _matCacheKey
 						append _matCacheVals gmMatl
+						append _matCacheSurf _rnSurfType
 						)  -- end inner else (standardMaterial fallback)
 					)
 					else
 					(
 						-- // renegade part of the code: cache hit by composite key
 						gmMatl = _matCacheVals[_matCacheHit]
+						if debugOutput and useW3DMatl and _matCacheSurf[_matCacheHit] != _rnSurfType do
+							format "*** [%] shares material '%' (surface type %), so its own surface type % is lost\n" meshes[i].header.meshName matlName _matCacheSurf[_matCacheHit] _rnSurfType
 					)
 					gmMeshes[i].material = gmMatl
 				)
@@ -1982,15 +1873,27 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 			-- Skip when No Multi-Mat already replaced gmMeshes[i] with a split node:
 			-- the split path already set up its own per-bucket UVs/normals, and the
 			-- original-sized arrays here would index out of range on the smaller node.
-			if not noMultiMatHandled and (meshes[i].matlPass != undefined) and (meshes[i].matlPass.textureStage != undefined) and (meshes[i].matlPass.textureStage.txCoords != undefined) then
+			-- UVs come from the pass the material's face ids came from. A native
+			-- multi-pass material shows its first textured pass, so use that one.
+			-- Any pass can lack UVs (vertex colour only), so fall back to the
+			-- first pass that has them.
+			local uvSets = #()
+			if meshes[i].matlPasses != undefined do
+				for mp in meshes[i].matlPasses do
+					for stg in mp.textureStages where stg != undefined and stg.txCoords != undefined do append uvSets stg.txCoords
+			local uvCoords = if uvSets.count > 0 then uvSets[1] else undefined
+			if not twoStageHandled and (meshes[i].matlPass != undefined) and (meshes[i].matlPass.textureStage != undefined) and (meshes[i].matlPass.textureStage.txCoords != undefined) do
+				uvCoords = meshes[i].matlPass.textureStage.txCoords
+			local uvDiffers = false
+			for uvSet in uvSets while not uvDiffers do
+				for v = 1 to uvSet.count while not uvDiffers do uvDiffers = (uvSet[v] != uvCoords[v])
+			if uvDiffers do append w3dSkippedContent "extra UV set (a pass or stage with its own texture coordinates) -- only one set is imported"
+			if not noMultiMatHandled and uvCoords != undefined then
 			(
-				numTVerts = meshes[i].matlPass.textureStage.txCoords.count
+				numTVerts = uvCoords.count
 				setNumTVerts gmMeshes[i] numTVerts
 				for v = 1 to numTVerts do
-				(
-					txCoord = meshes[i].matlPass.textureStage.txCoords[v]
-					setTVert gmMeshes[i] v (Point3 txCoord.x txCoord.y 0)
-				)
+					setTVert gmMeshes[i] v (Point3 uvCoords[v].x uvCoords[v].y 0)
 				numTFaces = meshes[i].faces.count
 				buildTVFaces gmMeshes[i]
 
@@ -1999,7 +1902,7 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 			)
 
 			-- set vert normals at v1.03
-			if not noMultiMatHandled do
+			if not noMultiMatHandled and meshes[i].normals != undefined do
 			(
 				for v = 1 to meshes[i].normals.count do
 				( setNormal gmMeshes[i] v meshes[i].normals[v] )
@@ -2029,7 +1932,7 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 			for pi = 1 to dcgPasses.count while dcgCols == undefined do
 			(
 				local pp = dcgPasses[pi]
-				if pp != undefined and pp.dcg != undefined and pp.dcg.count == gmMeshes[i].numverts do
+				if pp != undefined and pp.dcg != undefined and pp.dcg.count == meshes[i].verts.count do
 				(
 					-- ignore a degenerate all-(255,255,255,255) pass: it holds no
 					-- information and the exporter would drop it again anyway.
@@ -2039,6 +1942,8 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 					if varies do dcgCols = pp.dcg
 				)
 			)
+			if noMultiMatHandled and dcgCols != undefined do
+				append w3dSkippedContent "per-vertex colour/alpha (DCG) -- lost on meshes split by 'No Multi-Mat'"
 			if not noMultiMatHandled and dcgCols != undefined do
 			(
 				local dcgIsAlpha = false
@@ -2108,45 +2013,34 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 					(
 						if gmPivots[p] != undefined then
 						(
-							-- Same-name rigid mesh: W3D mesh and its target bone share a name
-								-- (Renegade vehicle/building parts, and the camera-aligned sprites in
-								-- files like o_em_cross). The mesh must OCCUPY the pivot -- inherit its
-								-- transform/parent/children, delete the redundant bone -- matching how
-								-- max2w3d re-exports it. Compare the ORIGINAL W3D mesh name, not
-								-- gmMeshes[i].name: the bone is created first, so w3dUniqueNodeName
-								-- already suffixed the mesh node to "<name>~01"; comparing the Max node
-								-- name never matched, leaving the mesh a stray "~01" child that on
-								-- re-export the '~' disqualified from normal mesh export (it returned an
-								-- empty proxy, geometry lost). Match on the W3D name; rename node clean.
-								if (stricmp meshes[i].header.meshName gmPivots[p].name == 0) then
+							-- Same-name rigid mesh: the mesh IS the bone on export, so it takes
+							-- the bone's place. Compare the W3D name, not the node name: the bone
+							-- was created first, so the node may carry a "_2" suffix.
+							if (stricmp meshes[i].header.meshName gmPivots[p].name == 0) then
 							(
-								gmMeshes[i].parent = gmPivots[p].parent
-								gmMeshes[i].rotation = gmPivots[p].rotation  --have not to swap the line of rotation and pos, why?
-								gmMeshes[i].pos = gmPivots[p].pos
-								for c = gmPivots[p].children.count to 1 by -1 do
-								(													   --only want to rearrange the hierarchy
-									if(gmPivots[p].children[c] != undefined) then
-									( gmPivots[p].children[c].parent = gmMeshes[i] )   --not the pivot positions of the children
-								)
-								disusedPivot = gmPivots[p]
+								w3dTakeOverPivot gmMeshes[i] gmPivots[p] meshes[i].header.meshName
 								gmPivots[p] = gmMeshes[i]
-								-- Delete the redundant bone FIRST to free its name, then rename
-								-- the mesh to the clean W3D name. Without freeing it first, setName
-								-- would re-suffix to "~01" and the round-trip bug would persist.
-								local _cleanNodeName = meshes[i].header.meshName
-								delete disusedPivot
-								gmMeshes[i].name = _cleanNodeName
 							)
 							else
 							(
 								gmMeshes[i].parent = gmPivots[p]
-								gmMeshes[i].rotation = gmPivots[p].rotation  --have not to swap the line of rotation and pos, why?
+								gmMeshes[i].rotation = gmPivots[p].rotation  -- rotation before pos: setting it moves the node
 								gmMeshes[i].pos = gmPivots[p].pos
 							)
+							if gmSplit[i] != undefined do
+								for piece in gmSplit[i] do
+								(
+									piece.parent = gmPivots[p]
+									piece.rotation = gmPivots[p].rotation
+									piece.pos = gmPivots[p].pos
+								)
 						)
 					)
 				)
 			)
+
+			if (stricmp gmMeshes[i].name meshes[i].header.meshName) != 0 do
+				format "*** Mesh % was renamed to % -- that name is already used in the scene\n" meshes[i].header.meshName gmMeshes[i].name
 
 			-- fix the influenced verts in infantry skin at v1.03
 			if (meshes[i].vertInfs != undefined) and (hier != undefined) then
@@ -2185,10 +2079,9 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 							newChunk = Editable_Mesh()
 							newChunk.mesh = tmpChunk
 							newChunk.name = hier.pivots[p].pivotName
-							newChunk.parent = gmPivots[p-1]
+							if p > 1 do newChunk.parent = gmPivots[p-1]  -- p == 1 is ROOTTRANSFORM, which has no node
 							update newChunk
 						)
-						update
 					)
 
 					if (autoBindType > 0) do
@@ -2213,6 +2106,68 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 					append depStacks currDepStack
 				)
 			)
+		)
+
+		-- Every imported mesh node with its source mesh index. Later passes walk
+		-- this list so the extra No Multi-Mat pieces get the same treatment.
+		local gmAllNodes = #()
+		local gmAllSrc = #()
+		for i = 1 to gmMeshes.count where gmMeshes[i] != undefined do
+		(
+			append gmAllNodes gmMeshes[i]; append gmAllSrc i
+			if gmSplit[i] != undefined do for piece in gmSplit[i] do ( append gmAllNodes piece; append gmAllSrc i )
+		)
+
+		-- Collision boxes (W3D_CHUNK_BOX). The file stores the centre and HALF the
+		-- size, relative to the bone the HLOD attaches the box to. An aligned box
+		-- (attribute bit 1) follows the bone's position but not its rotation.
+		-- Done before the bone conversion below so a box can stand in for its bone.
+		for bx in pickboxes while not _rnBonesOnly do
+		(
+			if rnSelection != undefined and (rnSelection.selectedOnly or rnSelection.meshes.count > 0) and (findItem rnSelection.meshes bx.boxName == 0) do continue
+			if not (_rnMeshInLod bx.boxName _rnLodMode hlodSet) do continue
+			local boxName = bx.boxName
+			local dotPos = findString boxName "."
+			if (dotPos != undefined) and (dotPos < boxName.count) do boxName = subString boxName (dotPos + 1) -1
+			local boxPivot = undefined
+			local boxPivotIx = 0
+			if hlodSet != undefined do
+			(
+				local boxLod = GetHLodObject bx.boxName
+				if boxLod != undefined and boxLod.pivotIndex > 0 do
+				(
+					boxPivotIx = boxLod.pivotIndex
+					boxPivot = gmPivots[boxPivotIx]
+				)
+			)
+			local gmBox = Box name:(w3dUniqueMeshName boxName) width:(2 * bx.extent.x) length:(2 * bx.extent.y) height:(2 * bx.extent.z) wirecolor:bx.boxColor
+			-- a Max box is built up from its base, not around its centre
+			local boxTM = transMatrix (bx.centre - [0, 0, bx.extent.z])
+			if boxPivot == undefined then gmBox.transform = boxTM
+			else
+			(
+				local pivotTM = boxPivot.transform
+				boxTM = if (bit.and bx.attrs 0x00000001) != 0 then (boxTM * (transMatrix pivotTM.translationpart)) else (boxTM * pivotTM)
+				if (stricmp boxName boxPivot.name) == 0 then
+				(
+					w3dTakeOverPivot gmBox boxPivot boxName
+					gmPivots[boxPivotIx] = gmBox
+				)
+				else gmBox.parent = boxPivot
+				-- node sits on the bone; the offset puts the geometry in place
+				gmBox.transform = pivotTM
+				local offTM = boxTM * (inverse pivotTM)
+				gmBox.objectOffsetRot = offTM.rotationpart
+				gmBox.objectOffsetPos = offTM.translationpart
+			)
+			-- box attributes go through the same wwSetFlags helper as mesh attributes
+			if importExtendedW3D do
+			(
+				try ( wwSetFlags gmBox bx.attrs )
+				catch ( format "*** [%] box attributes not applied (rebuilt max2w3d.dle required): %\n" gmBox.name (getCurrentException()) )
+			)
+			if debugOutput do
+				format "  box [%] pivot=% attrs=% (props: %)\n" gmBox.name boxPivotIx (bit.intAsHex bx.attrs) (cfDecodeW3DAttrs bx.attrs)
 		)
 
 		--somehow when inserting max bones directly to the code generating gmPivots some parts of meshes start flipping around.
@@ -2591,14 +2546,6 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 			) --for end
 		) --if end
 
-		/*for i=1 to cmpAnim.channels.count do
-		(
-			if cmpAnim.channels[i].type == 2 then
-				format "%;%;%\n" cmpAnim.channels[i].pivotID cmpAnim.channels[i].increment gmPivots[cmpAnim.channels[i].pivotID].name
-			else
-				format "%;%;%\n" cmpAnim.channels[i].pivotID cmpAnim.channels[i].timeCodesCount gmPivots[cmpAnim.channels[i].pivotID].name
-		)*/
-
 		if (cmpAnim != undefined) and (hier != undefined) and _rnImportAnim then
 		(
 			if cmpAnim.header.frameCount < 1 do cmpAnim.header.frameCount = 1
@@ -2683,56 +2630,6 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 											)
 										)
 									)
-									else if cmpAnim.channels[i].type == 2 do
-									(
-										k = getKeyIndex curObj.pos.controller 1
-										if k == 0 then
-										(
-											curKey = addNewKey curObj.pos.controller 1
-											curKey.value = datumPos + [curChn.initDelta,0,0] * (inverse datumRot)
-										)
-										else
-										(
-											curKey = curObj.pos.controller.keys[k]
-											curKey.value += [curChn.initDelta,0,0] * (inverse datumRot)
-										)
-										prevKey = curKey
-
-										byteIdx = 1
-										bitIdx = 1
-
-										--print ("-----" + (cmpAnim.channels[i].pivotID As String) + "-----")
-										--print ("Type:" + (cmpAnim.channels[i].flags As String))
-										--print ("Frames:" + (cmpAnim.channels[i].framesCount As String))
-										--print (cmpAnim.channels[i].values.count)
-										--for b = 1 to cmpAnim.channels[i].values.count do
-										--( print cmpAnim.channels[i].values[b] )
-										for t = 2 to cmpAnim.channels[i].values.count do
-										(
-
-											for bitIdx = 1 to 8 do
-											(
-												curVal = bit.get (curChn.values[byteIdx]) bitIdx
-												--print curVal
-											)
-										)
-											/*if curVal then
-											(
-												curKey = addNewKey curObj.pos.controller t
-												temp = [curChn.increment,0,0] * (inverse datumRot)
-												break()
-												curKey.value = prevKey.value + [curChn.increment,0,0]
-												prevKey = curKey
-												break()
-											)
-											else
-											(
-												curKey = addNewKey curObj.pos.controller t
-												curKey.value = prevKey.value - [curChn.increment,0,0]
-												prevKey = curKey
-											)*/
-										--)
-									)
 								)
 								0x0001: --ANIM_CHANNEL_TIMECODED_Y = 1
 								(
@@ -2776,25 +2673,6 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 											)
 										)
 									)
-									if cmpAnim.channels[i].type == 2 do
-									(
-										k = getKeyIndex curObj.pos.controller 1
-										if k == 0f then
-										(
-											curKey = addNewKey curObj.pos.controller 1
-											curKey.value = datumPos + [0,curChn.initDelta,0] * (inverse datumRot)
-										)
-										else
-										(
-											curKey = curObj.pos.controller.keys[k]
-											curKey.value += [0,curChn.initDelta,0] * (inverse datumRot)
-										)
-
-										--print ("-----" + (cmpAnim.channels[i].pivotID As String) + "-----")
-										--print ("Type:" + (cmpAnim.channels[i].flags As String))
-										--print ("Frames:" + (cmpAnim.channels[i].framesCount As String))
-										--print (cmpAnim.channels[i].values.count)
-									)
 								)
 								0x0002: --ANIM_CHANNEL_TIMECODED_Z = 2
 								(
@@ -2837,25 +2715,6 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 											)
 										)
 									)
-									if cmpAnim.channels[i].type == 2 do
-									(
-										k = getKeyIndex curObj.pos.controller 1
-										if k == 0f then
-										(
-											curKey = addNewKey curObj.pos.controller 1
-											curKey.value = datumPos + [0,0,curChn.initDelta] * (inverse datumRot)
-										)
-										else
-										(
-											curKey = curObj.pos.controller.keys[k]
-											curKey.value += [0,0,curChn.initDelta] * (inverse datumRot)
-										)
-
-										--print ("-----" + (cmpAnim.channels[i].pivotID As String) + "-----")
-										--print ("Type:" + (cmpAnim.channels[i].flags As String))
-										--print ("Frames:" + (cmpAnim.channels[i].framesCount As String))
-										--print (cmpAnim.channels[i].values.count)
-									)
 								)
 								0x0006: --ANIM_CHANNEL_TIMECODED_Q = 6
 								(
@@ -2889,16 +2748,6 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 											)*/
 										)
 									)
-									if cmpAnim.channels[i].type == 2 do
-									(
-										curKey = addNewKey curObj.rotation.controller 1
-										curKey.value = datumRot + curChn.initDelta
-
-										--print ("-----" + (cmpAnim.channels[i].pivotID As String) + "-----")
-										--print ("Type:" + (cmpAnim.channels[i].flags As String))
-										--print ("Frames:" + (cmpAnim.channels[i].framesCount As String))
-										--print (cmpAnim.channels[i].values.count)
-									)
 								)
 								0x000F:
 								(
@@ -2906,46 +2755,6 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 							)
 						)
 					)
-					--for i = 1 to cmpAnim.bitchannels.count do
-					--(
-					--	curChn = cmpAnim.bitchannels[i]
-					--	curObj = gmPivots[curChn.pivotID] -- test at v1.04
-					--	if curObj != undefined then
-					--	(
-					--		case curChn.flags of
-					--		(
-					--			--0x0000: --BIT_CHANNEL_VIS = 0	// turn meshes on and off depending on anim frame.
-					--			0x0001: --BIT_CHANNEL_TIMECODED_VIS = 1
-					--			(
-					--				defVal = (curChn.defaultVal > 0)
-					--				curObj.visibility = defVal
-					--				curObj.visibility.controller = On_Off()
-					--				curKey = addNewKey curObj.visibility.controller 0
-					--				curKey.selected = defVal
-					--				prevVal = defVal
-					--				byteIdx = 1
-					--				bitIdx = 1
-					--				for t = 1 to curChn.timeCodesCount do
-					--				(
-					--					f = curChn.values[t].time
-					--					curVal = bit.get (curChn.values[byteIdx]) bitIdx
-					--					if curVal != prevVal then
-					--					(
-					--						curKey = addNewKey curObj.visibility.controller (f + 1)
-					--						curKey.selected = curVal
-					--						prevVal = curVal
-					--					)
-					--					bitIdx += 1
-					--					if bitIdx > 8 then
-					--					(
-					--						byteIdx += 1
-					--						bitIdx = 1
-					--					)
-					--				)
-					--			)
-					--		)
-					--	)
-					--) --for end
 				)
 				0x1: --ANIM_FLAVOUR_ADAPTIVE_DELTA
 				(
@@ -3072,17 +2881,16 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 		-- the vert count Skin already weighted to.
 		if fixVertices do
 		(
-			for i = 1 to gmMeshes.count do
+			for gmIx = 1 to gmAllNodes.count do
 			(
-				if gmMeshes[i] == undefined do continue
-
+				local gmNode = gmAllNodes[gmIx]
 				-- Skip skinned meshes: Skin's per-vertex weights are bound to specific
 				-- vertex indices, and welding renumbers/removes verts, which would
 				-- silently break the binding. Skinning is the higher-priority feature.
 				local isSkinned = false
 				try
 				(
-					for m in gmMeshes[i].modifiers while not isSkinned do
+					for m in gmNode.modifiers while not isSkinned do
 					(
 						local cn = (classOf m) as string
 						if cn == "Skin" or cn == "Physique" do isSkinned = true
@@ -3092,53 +2900,53 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 				if isSkinned then
 				(
 					if debugOutput do
-						format "  -> Fix Vertices [%]: skipped (mesh has Skin/Physique; weld would break weights)\n" gmMeshes[i].name
+						format "  -> Fix Vertices [%]: skipped (mesh has Skin/Physique; weld would break weights)\n" gmNode.name
 					continue
 				)
 
 				try
 				(
-					local vBefore = gmMeshes[i].numVerts
+					local vBefore = gmNode.numVerts
 					local elementId = 0
 
-					for f = 1 to gmMeshes[i].numFaces do
-						setFaceSmoothGroup gmMeshes[i] f 0
-					update gmMeshes[i]
+					for f = 1 to gmNode.numFaces do
+						setFaceSmoothGroup gmNode f 0
+					update gmNode
 
 					local visited = #{}
-					for f = 1 to gmMeshes[i].numFaces do
+					for f = 1 to gmNode.numFaces do
 					(
 						if visited[f] do continue
 						elementId += 1
-						local elemFaces = meshOp.getElementsUsingFace gmMeshes[i] #{f}
+						local elemFaces = meshOp.getElementsUsingFace gmNode #{f}
 						local sg = bit.shift 1 (mod (elementId - 1) 32)
 						for ef in elemFaces do
 						(
-							setFaceSmoothGroup gmMeshes[i] ef sg
+							setFaceSmoothGroup gmNode ef sg
 							visited[ef] = true
 						)
 					)
-					update gmMeshes[i]
+					update gmNode
 
-					meshOp.weldVertsByThreshold gmMeshes[i] #all 0.01
-					update gmMeshes[i]
+					meshOp.weldVertsByThreshold gmNode #all 0.01
+					update gmNode
 
 					if debugOutput do
 					(
 						try
 						(
-							local vAfter = gmMeshes[i].numVerts
+							local vAfter = gmNode.numVerts
 							local welded = vBefore - vAfter
 							local sgSpan = if elementId <= 32 then (elementId as string) else ("32 (cycled, " + (elementId as string) + " elements)")
-							format "  -> Fix Vertices [%]: cleared SGs, found % element(s), assigned SG span=%, welded %->% verts (-% removed) at threshold 0.01\n" gmMeshes[i].name elementId sgSpan vBefore vAfter welded
+							format "  -> Fix Vertices [%]: cleared SGs, found % element(s), assigned SG span=%, welded %->% verts (-% removed) at threshold 0.01\n" gmNode.name elementId sgSpan vBefore vAfter welded
 						)
-						catch ( format "  -> Fix Vertices [%]: completed but debug print failed: %\n" gmMeshes[i].name (getCurrentException()) )
+						catch ( format "  -> Fix Vertices [%]: completed but debug print failed: %\n" gmNode.name (getCurrentException()) )
 					)
 				)
 				catch
 				(
 					if debugOutput do
-						format "  -> Fix Vertices [%]: FAILED with error: %\n" gmMeshes[i].name (getCurrentException())
+						format "  -> Fix Vertices [%]: FAILED with error: %\n" gmNode.name (getCurrentException())
 				)
 			)
 		)
@@ -3154,15 +2962,16 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 		(
 			if debugOutput do
 				format "=== Import extended W3D Info: applying mesh-header attrs ===\n"
-			for i = 1 to gmMeshes.count do
+			for gmIx = 1 to gmAllNodes.count do
 			(
-				if gmMeshes[i] == undefined do continue
-				if meshes[i] == undefined or meshes[i].header == undefined do continue
-				local hdr = meshes[i].header
+				local gmNode = gmAllNodes[gmIx]
+				local srcMesh = meshes[gmAllSrc[gmIx]]
+				if srcMesh == undefined or srcMesh.header == undefined do continue
+				local hdr = srcMesh.header
 				if debugOutput do
 				(
 					format "  [%] read: attrs=% sortLevel=% (props: %)\n" \
-						gmMeshes[i].name (bit.intAsHex hdr.attrs) hdr.sortLevel (cfDecodeW3DAttrs hdr.attrs)
+						gmNode.name (bit.intAsHex hdr.attrs) hdr.sortLevel (cfDecodeW3DAttrs hdr.attrs)
 				)
 				-- Strip the PRELIT bits (W3D_MESH_FLAG_PRELIT_MASK 0x0F000000) before
 				-- re-applying header attrs (v21.12). Prelit data is authored by the
@@ -3178,24 +2987,24 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 				)
 				try
 				(
-					wwSetFlags gmMeshes[i] _applyAttrs
-					wwSetSorting gmMeshes[i] hdr.sortLevel
+					wwSetFlags gmNode _applyAttrs
+					wwSetSorting gmNode hdr.sortLevel
 					if debugOutput do
-						format "  [%] applied: wwSetFlags + wwSetSorting OK\n" gmMeshes[i].name
+						format "  [%] applied: wwSetFlags + wwSetSorting OK\n" gmNode.name
 				)
 				catch
 				(
 					if debugOutput do
-						format "  [%] FAILED to apply (rebuilt max2w3d.dle required): %\n" gmMeshes[i].name (getCurrentException())
+						format "  [%] FAILED to apply (rebuilt max2w3d.dle required): %\n" gmNode.name (getCurrentException())
 				)
 			)
 		)
 
 		if fixNormals do
 		(
-			for i = 1 to gmMeshes.count do
+			for gmIx = 1 to gmAllNodes.count do
 			(
-				if gmMeshes[i] == undefined do continue
+				local gmNode = gmAllNodes[gmIx]
 				try
 				(
 					-- Smoothing-group baseline write goes to the base mesh; if a modifier is
@@ -3210,17 +3019,17 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 					(
 						try
 						(
-							for f = 1 to gmMeshes[i].numFaces do
-								setFaceSmoothGroup gmMeshes[i] f 1
-							update gmMeshes[i]
+							for f = 1 to gmNode.numFaces do
+								setFaceSmoothGroup gmNode f 1
+							update gmNode
 						) catch ()
 					)
 
 					local enMod = Edit_Normals()
-					addModifier gmMeshes[i] enMod
+					addModifier gmNode enMod
 
 					local prevSel = selection as array
-					select gmMeshes[i]
+					select gmNode
 					max modify mode
 
 					subobjectLevel = 0
@@ -3246,38 +3055,6 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 		)
 		-- ---- end deferred ----
 
-		if pickbox != undefined then
-		(
-			sName = pickbox.boxName
-			dotPos = findString sName "."
-			if (dotPos != undefined) and (dotPos < sName.count) do (sName = subString sName (dotPos + 1) -1)
-			gmBox = Box name:sName pos:pickbox.centre
-			gmBox.width = pickbox.extent.x
-			gmBox.length = pickbox.extent.y
-			gmBox.height = pickbox.extent.z
-			gmBox.wirecolor = pickbox.boxColor
-
-			-- W3DBOX attrs (W3D_BOX_ATTRIBUTE_ALIGNED/ORIENTED + W3D_MESH_FLAG_COLLISION_TYPE_*)
-			-- get decoded by the same wwSetFlags helper used for meshes.
-			if importExtendedW3D do
-			(
-				if debugOutput do
-					format "  [%] read: box attrs=% (props: %)\n" \
-						gmBox.name (bit.intAsHex pickbox.attrs) (cfDecodeW3DAttrs pickbox.attrs)
-				try
-				(
-					wwSetFlags gmBox pickbox.attrs
-					if debugOutput do
-						format "  [%] applied: wwSetFlags OK\n" gmBox.name
-				)
-				catch
-				(
-					if debugOutput do
-						format "  [%] FAILED to apply (rebuilt max2w3d.dle required): %\n" gmBox.name (getCurrentException())
-				)
-			)
-		)
-
 		-- ---- renegade: aggregate and proxy bones ----
 		-- Aggregates (0x705): referenced sub-objects that aren't imported as geometry;
 		-- represented as hidden point helpers parented to the declared bone.
@@ -3299,7 +3076,7 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 					local dotPos = findString agg.name "."
 					local shortName = if dotPos != undefined then (subString agg.name (dotPos + 1) -1) else agg.name
 					-- renegade selection filter
-					if rnSelection != undefined and rnSelection.aggregates.count > 0 do
+					if rnSelection != undefined and (rnSelection.selectedOnly or rnSelection.aggregates.count > 0) do
 						if findItem rnSelection.aggregates shortName == 0 do continue
 					local aggNode = W3DImporterInit.makeShape _aShape (w3dUniqueNodeName shortName) _aSize _aColor
 					hide aggNode
@@ -3326,7 +3103,7 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 					local dotPos = findString prx.name "."
 					local shortName = if dotPos != undefined then (subString prx.name (dotPos + 1) -1) else prx.name
 					-- renegade selection filter
-					if rnSelection != undefined and rnSelection.proxies.count > 0 do
+					if rnSelection != undefined and (rnSelection.selectedOnly or rnSelection.proxies.count > 0) do
 						if findItem rnSelection.proxies shortName == 0 do continue
 					local prxNode = W3DImporterInit.makeShape _pShape (w3dUniqueNodeName shortName) _pSize _pColor
 					-- Visual marker only -- do NOT export it. The HLOD proxy array is generated by
@@ -3399,7 +3176,10 @@ function cfW3DImporter w3dfilename splitMeshes autoBindType batch debugOutput us
 		)
 
 		if _rnAborted do
+		(
+			::w3dImportAborted = true
 			format "*** Import incomplete -- partial scene left for manual cleanup ***\n"
+		)
 	)
 )
 

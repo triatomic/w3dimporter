@@ -3,7 +3,7 @@
 -- Parses a picked .w3d using existing script-scope readers, shows all lists,
 -- then calls cfW3DImporter with an optional RenegadeSelection filter.
 -- ---------------------------------------------------------------------------
-rollout rltRenegade "W3D Importer - Advanced" width:718 height:575 silentErrors:false
+rollout rltRenegade "W3D Importer - Renegade Import" width:718 height:575 silentErrors:false
 (
 	-- parsed data kept at rollout scope so import handlers can read it
 	local rnFilename   = undefined
@@ -13,6 +13,8 @@ rollout rltRenegade "W3D Importer - Advanced" width:718 height:575 silentErrors:
 	local rnBoneNames  = #()   -- pivot names
 	local rnAggNames   = #()   -- aggregate short names
 	local rnProxNames  = #()   -- proxy short names
+	local rnDazzCount  = 0     -- W3D_CHUNK_DAZZLE count (shown only; dazzles aren't imported)
+	local rnBoxCount   = 0     -- W3D_CHUNK_BOX count
 	local rnAnimFrames = 0     -- frame count from anim header (0 = no animation)
 	local rnAnimRate   = 0     -- fps from anim header
 
@@ -34,18 +36,11 @@ rollout rltRenegade "W3D Importer - Advanced" width:718 height:575 silentErrors:
 	button btnProxClear  "Clear"  pos:[398,254] width:64
 
 	-- Aggregates
-	groupBox grpAggSel "Aggregates Selection:" pos:[479,25] width:226 height:192
-	multiListBox mlbAgg "" pos:[488,43] width:208 height:10
-	button btnAggAll    "All"    pos:[489,187] width:64
-	button btnAggInvert "Invert" pos:[560,187] width:64
-	button btnAggClear  "Clear"  pos:[631,187] width:64
-
-	-- Dazzles (display only — dazzles not imported by cfW3DImporter)
-	groupBox grpDazzSel "Dazzles Selection:" pos:[479,227] width:226 height:200
-	multiListBox mlbDazzles "" pos:[488,246] width:208 height:10
-	button btnDazzAll    "All"    pos:[489,395] width:64
-	button btnDazzInvert "Invert" pos:[560,395] width:64
-	button btnDazzClear  "Clear"  pos:[631,395] width:64
+	groupBox grpAggSel "Aggregates Selection:" pos:[479,25] width:226 height:402
+	multiListBox mlbAgg "" pos:[488,43] width:208 height:25
+	button btnAggAll    "All"    pos:[489,395] width:64
+	button btnAggInvert "Invert" pos:[560,395] width:64
+	button btnAggClear  "Clear"  pos:[631,395] width:64
 
 	-- Animation: dropdown gates the From/To spinners.
 	-- Items + spinner range are populated from the file's actual frame count
@@ -148,15 +143,14 @@ rollout rltRenegade "W3D Importer - Advanced" width:718 height:575 silentErrors:
 		lblBonesV.caption  = boneCnt         as string
 		lblAggV.caption    = aggCnt          as string
 		lblProxV.caption   = proxCnt         as string
-		lblDazzV.caption   = "0"
-		lblBoxesV.caption  = "0"
+		lblDazzV.caption   = rnDazzCount as string
+		lblBoxesV.caption  = rnBoxCount as string
 		lblFramesV.caption  = if rnAnimFrames > 0 then (rnAnimFrames as string) else "N/A"
 		lblFrameRtV.caption = if rnAnimRate   > 0 then (rnAnimRate   as string) else "N/A"
 
 		mlbMeshes.items   = rnMeshNames
 		mlbProxies.items  = rnProxNames
 		mlbAgg.items      = rnAggNames
-		mlbDazzles.items  = #()
 		lbBonesList.items = rnBoneNames
 
 		-- LOD dropdown: "All", one entry per LOD index (capped to lodArrays.count), "None"
@@ -222,7 +216,7 @@ rollout rltRenegade "W3D Importer - Advanced" width:718 height:575 silentErrors:
 			local sm = getSelectedItems mlbMeshes
 			local sp = getSelectedItems mlbProxies
 			local sa = getSelectedItems mlbAgg
-			RenegadeSelection meshes:sm proxies:sp aggregates:sa importAnim:doAnim importBones:doBones bonesOnly:false lodMode:lodMd animFrom:aFrom animTo:aTo depBonesOnly:depB originBone:origB
+			RenegadeSelection selectedOnly:true meshes:sm proxies:sp aggregates:sa importAnim:doAnim importBones:doBones bonesOnly:false lodMode:lodMd animFrom:aFrom animTo:aTo depBonesOnly:depB originBone:origB
 		)
 		else
 		(
@@ -293,15 +287,6 @@ rollout rltRenegade "W3D Importer - Advanced" width:718 height:575 silentErrors:
 		for i = 1 to mlbAgg.items.count do if not mlbAgg.selection[i] do inv[i] = true
 		mlbAgg.selection = inv
 		btnImportSel.enabled = (getSelectedItems mlbMeshes).count > 0 or (getSelectedItems mlbProxies).count > 0 or (getSelectedItems mlbAgg).count > 0
-	)
-
-	on btnDazzAll    pressed do mlbDazzles.selection = #{1..mlbDazzles.items.count}
-	on btnDazzClear  pressed do mlbDazzles.selection = #{}
-	on btnDazzInvert pressed do
-	(
-		local inv = #{}
-		for i = 1 to mlbDazzles.items.count do if not mlbDazzles.selection[i] do inv[i] = true
-		mlbDazzles.selection = inv
 	)
 
 	-- enable Import Selected whenever any list selection changes
@@ -382,6 +367,8 @@ rollout rltRenegade "W3D Importer - Advanced" width:718 height:575 silentErrors:
 		rnBoneNames  = #()
 		rnAggNames   = #()
 		rnProxNames  = #()
+		rnDazzCount  = 0
+		rnBoxCount   = 0
 		rnAnimFrames = 0
 		rnAnimRate   = 0
 
@@ -408,6 +395,8 @@ rollout rltRenegade "W3D Importer - Advanced" width:718 height:575 silentErrors:
 						append rnMeshNames (mhdr.containerName + "." + mhdr.meshName)
 					fseek fs cEnd #seek_set
 				)
+				0x00000740: ( rnBoxCount += 1;  fseek fs cSize #seek_cur )
+				0x00000900: ( rnDazzCount += 1; fseek fs cSize #seek_cur )
 				0x00000700: ( rnParsedHlod = ReadHLod fs cEnd )
 				0x00000200: -- W3D_CHUNK_ANIMATION
 				(

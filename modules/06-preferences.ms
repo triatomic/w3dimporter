@@ -17,7 +17,6 @@ struct W3D_Importer_Init
 	ImporterInitFile = (getDir #userScripts) + "\\W3D-Importer.ini",
 	Initialized = false,
 	CurrentProfile,
-	W3DPaths = #(),
 	ProfilesList = #(),
 	-- Per-profile values, packed: 12 fields per profile.
 	-- index = (12 * (profile - 1)) + fieldOffset, fieldOffsets:
@@ -115,8 +114,6 @@ struct W3D_Importer_Init
 	fn saveToFile =
 	(
 		setINISetting ImporterInitFile "W3D_Importer" "CurrentProfile" (CurrentProfile as string)
-		for i = 1 to 5 do
-			if W3DPaths[i] != undefined do setINISetting ImporterInitFile "W3D_Importer" ("W3DPath_" + i as string) W3DPaths[i]
 		-- Clear and rewrite the profiles list (so a deleted profile vanishes).
 		for i = 1 to 20 do delIniSetting ImporterInitFile "Profiles_List" (i as string)
 		for i = 1 to ProfilesList.count do
@@ -162,14 +159,6 @@ struct W3D_Importer_Init
 
 		CurrentProfile = (getINISetting ImporterInitFile "W3D_Importer" "CurrentProfile") as integer
 		if CurrentProfile == 0 or CurrentProfile == undefined do CurrentProfile = 1
-
-		W3DPaths = #()
-		for i = 1 to 5 do
-		(
-			local p = getINISetting ImporterInitFile "W3D_Importer" ("W3DPath_" + i as string)
-			if p != "" do append W3DPaths p
-		)
-		if W3DPaths.count == 0 do W3DPaths[1] = (getDir #maxroot)
 
 		-- Profiles list: read indices 1..20 until we hit a gap.
 		ProfilesList = #()
@@ -262,7 +251,7 @@ rollout W3DNewProfile "New Profile" width:323 height:85
 	on CancelButton pressed do destroyDialog W3DNewProfile
 )
 
-rollout W3DPreferences "W3D Importer Preferences" width:418 height:425
+rollout W3DPreferences "W3D Importer Preferences" width:418 height:356
 (
 	local ProfilesSettings = #()
 
@@ -297,13 +286,9 @@ rollout W3DPreferences "W3D Importer Preferences" width:418 height:425
 	button RestoreButton "Restore" pos:[329,290] width:75
 	checkbox AutoOpenCheck "Auto-open importer on Max startup" pos:[18,291] width:300 align:#left tooltip:"Off by default. When on, the importer dialog reopens automatically each time Max loads the plugin."
 
-	groupBox W3DPathGroup "Default W3D Path:" width:410 height:57 pos:[4,326]
-	dropdownlist W3DPathCombo pos:[14,347] width:310 align:#left
-	button BrowseButton "Browse" pos:[329,347] width:75
-
-	button OkButton "OK" pos:[173,395] width:75
-	button CancelButton "Cancel" pos:[254,395] width:75
-	button ApplyButton "Apply" pos:[335,395] width:75
+	button OkButton "OK" pos:[173,326] width:75
+	button CancelButton "Cancel" pos:[254,326] width:75
+	button ApplyButton "Apply" pos:[335,326] width:75
 
 	fn UpdateProfile sel restore:false isNew:false fromInit:false =
 	(
@@ -408,33 +393,12 @@ rollout W3DPreferences "W3D Importer Preferences" width:418 height:425
 		ApplyButton.enabled = true
 	)
 
-	fn UpdateW3DPaths val =
-	(
-		local tmpPaths = W3DPathCombo.items
-		local pathCount = tmpPaths.count
-		local currentPath = tmpPaths[val]
-		if pathCount > 1 do
-		(
-			while pathCount > 1 do
-			(
-				if pathCount <= val do tmpPaths[pathCount] = tmpPaths[pathCount - 1]
-				pathCount -= 1
-			)
-			tmpPaths[1] = currentPath
-			W3DPathCombo.items = tmpPaths
-			W3DPathCombo.selection = 1
-		)
-		ApplyButton.enabled = true
-	)
-
 	fn ApplyChanges =
 	(
 		W3DImporterInit.ProfilesList = #()
 		join W3DImporterInit.ProfilesList ProfileCombo.items
 		W3DImporterInit.UserProfiles = #()
 		join W3DImporterInit.UserProfiles ProfilesSettings
-		W3DImporterInit.W3DPaths = #()
-		join W3DImporterInit.W3DPaths W3DPathCombo.items
 		W3DImporterInit.CurrentProfile = ProfileCombo.selection
 		W3DImporterInit.saveToFile()
 		setINISetting W3DImporterInit.ImporterInitFile "Startup" "AutoOpen" (if AutoOpenCheck.checked then "1" else "0")
@@ -461,8 +425,6 @@ rollout W3DPreferences "W3D Importer Preferences" width:418 height:425
 		pShapeCombo.items = Shapes
 		aShapeCombo.items = Shapes
 		dShapeCombo.items = Shapes
-
-		W3DPathCombo.items = (local p = #(); join p W3DImporterInit.W3DPaths; p)
 
 		AutoOpenCheck.checked = ((getINISetting W3DImporterInit.ImporterInitFile "Startup" "AutoOpen") == "1")
 
@@ -521,31 +483,6 @@ rollout W3DPreferences "W3D Importer Preferences" width:418 height:425
 
 	on RestoreButton pressed do UpdateProfile ProfileCombo.selection restore:true
 	on AutoOpenCheck changed state do ApplyButton.enabled = true
-
-	on W3DPathCombo selected val do UpdateW3DPaths val
-	on BrowseButton pressed do
-	(
-		local picked = getSavePath caption:"Choose Default W3D Folder"
-		if picked != undefined do
-		(
-			local existing = findItem W3DPathCombo.items picked
-			if existing > 0 then UpdateW3DPaths existing
-			else
-			(
-				local tmpPaths = W3DPathCombo.items
-				local pathCount = tmpPaths.count + 1
-				while pathCount > 1 do
-				(
-					if pathCount <= 5 do tmpPaths[pathCount] = tmpPaths[pathCount - 1]
-					pathCount -= 1
-				)
-				tmpPaths[1] = picked
-				W3DPathCombo.items = tmpPaths
-				W3DPathCombo.selection = 1
-				ApplyButton.enabled = true
-			)
-		)
-	)
 
 	on OkButton     pressed do ( if ApplyButton.enabled do ApplyChanges(); destroyDialog W3DPreferences )
 	on CancelButton pressed do destroyDialog W3DPreferences

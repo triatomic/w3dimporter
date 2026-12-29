@@ -70,7 +70,8 @@ fn ExtractMixEntry mixPath entryName outPath =
 	local mf = Mix_File()
 	if not mf.ReadMix mixStream do ( fclose mixStream; return undefined )
 	local names = mf.getMixFilesNames mixStream
-	local idx = findItem names entryName
+	local idx = 0
+	for i = 1 to names.count while idx == 0 do if (stricmp names[i] entryName) == 0 do idx = i
 	if idx == 0 do ( fclose mixStream; return undefined )
 	if not mf.getMixFile mixStream idx do ( fclose mixStream; return undefined )
 
@@ -82,6 +83,46 @@ fn ExtractMixEntry mixPath entryName outPath =
 	fclose out
 	fclose mixStream
 	outPath
+)
+
+-- Name of the separate skeleton file a .w3d needs, or undefined when its bones
+-- are in the file itself. Same order as cfW3DImporter: the animation header wins
+-- over the HLOD header.
+fn w3dNeededSkeleton w3dPath =
+(
+	local fs = fopen w3dPath "rb"
+	if fs == undefined do return undefined
+	local hlodSkel, animSkel
+	local hasBones = false
+	try
+	(
+		fseek fs 0 #seek_end
+		local fsize = ftell fs
+		fseek fs 0 #seek_set
+		while (ftell fs) < fsize do
+		(
+			local id = ReadLong fs #unsigned
+			local chunkEnd = (GetChunkSize (ReadLong fs #unsigned)) + (ftell fs)
+			if id == 0x00000100 do hasBones = true
+			if (id == 0x00000700 or id == 0x00000200 or id == 0x00000280) and (ftell fs) < chunkEnd do
+			(
+				-- the header is the first sub-chunk
+				local subId = ReadLong fs #unsigned
+				ReadLong fs #unsigned
+				case subId of
+				(
+					0x00000701: hlodSkel = (ReadHLodHeader fs).hierarchyName
+					0x00000201: animSkel = (ReadAnimationHeader fs).skelName
+					0x00000281: animSkel = (ReadCompressedAnimationHeader fs).skelName
+				)
+			)
+			fseek fs chunkEnd #seek_set
+		)
+	)
+	catch ( format "*** Could not check % for a skeleton: %\n" w3dPath (getCurrentException()) )
+	fclose fs
+	local skel = if animSkel != undefined then animSkel else hlodSkel
+	if hasBones or skel == "" then undefined else skel
 )
 
 -- Multi-select listbox of .w3d entries inside the chosen mix. The listbox is
@@ -109,7 +150,7 @@ rollout SelectFromMixDlg "Select W3D File(s) From Mix" width:340 height:465
 		ckbAdvanced.checked = mixDlgUseAdvanced
 		-- Dynamic tooltip: temp dir varies per user (lives under their AppData),
 		-- so resolve at open-time rather than baking it in.
-		btnImport.tooltip = "Extracts selected entries to:\n" + (getDir #temp)
+		btnImport.tooltip = "Extracts selected entries to a w3di_<mix name> folder in:\n" + (getDir #temp)
 	)
 
 	on btnAll    pressed do lbW3D.selection = #{1..lbW3D.items.count}
@@ -203,16 +244,29 @@ fn DoSelectFromMix =
 	local extW3D = try ( rltMain.ckbImportExtendedW3D.checked ) catch ( false )
 	local extSkel = try ( if rltMain.ckbUseExternalSkel.checked then rltMain.externalSkeletonFile else undefined ) catch ( undefined )
 
-	local tmpDir = getDir #temp
-	local mixBase = getFilenameFile mixPath
+	-- One folder per mix, original file names inside: the importer looks for a
+	-- model's skeleton next to it, under the plain name.
+	local outDir = (getDir #temp) + "\\w3di_" + (getFilenameFile mixPath)
+	makeDir outDir all:true
 	local extracted = #()
 	for entry in mixDlgSelected do
 	(
-		-- Namespace temp filenames by mix basename so two mixes with the same
-		-- entry name don't clobber each other across consecutive imports.
-		local outPath = tmpDir + "\\w3di_" + mixBase + "_" + entry
+		-- filenameFromPath: an entry name must not be able to leave outDir
+		local outPath = outDir + "\\" + (filenameFromPath entry)
 		local got = ExtractMixEntry mixPath entry outPath
-		if got != undefined then append extracted got
+		if got != undefined then
+		(
+			append extracted got
+			local skel = w3dNeededSkeleton got
+			if skel != undefined do
+			(
+				local skelPath = outDir + "\\" + skel + ".w3d"
+				local skelEntry = undefined
+				for n in names while skelEntry == undefined do
+					if (stricmp (filenameFromPath n) (skel + ".w3d")) == 0 do skelEntry = n
+				if skelEntry != undefined and not (doesFileExist skelPath) do ExtractMixEntry mixPath skelEntry skelPath
+			)
+		)
 		else format "Failed to extract: %\n" entry
 	)
 	if extracted.count == 0 do

@@ -34,6 +34,85 @@ fn w3dDominantSurfaceType faces =
 	return seen[bestIx]
 )
 
+-- W3D shader -> W3DMaterial blend mode: 0=Opaque 1=Add 2=Multiply
+-- 3=MultiplyAndAdd 4=Screen 5=AlphaBlend 6=AlphaTest 7=AlphaTestAndBlend
+-- 8=Custom. alphaTest is checked before the opaque/add patterns because the
+-- AlphaTest preset has the same src/dst as Opaque.
+fn w3dShaderBlendMode sh =
+(
+	if sh == undefined do return 0
+	if (sh.srcBlend == 2) and (sh.destBlend == 5) do return (if sh.alphaTest != 0 then 7 else 5)
+	if sh.alphaTest != 0 do return 6
+	if (sh.srcBlend == 1) and (sh.destBlend == 0) do return 0
+	if (sh.srcBlend == 1) and (sh.destBlend == 1) do return 1
+	if (sh.srcBlend == 0) and (sh.destBlend == 2) do return 2
+	if (sh.srcBlend == 1) and (sh.destBlend == 2) do return 3
+	if (sh.srcBlend == 1) and (sh.destBlend == 3) do return 4
+	8
+)
+
+fn w3dBlendModeLabel bm =
+(
+	#("Opaque", "Add", "Multiply", "MultiplyAndAdd", "Screen", "AlphaBlend", "AlphaTest", "AlphaTestAndBlend", "Custom")[bm + 1]
+)
+
+-- When two shaders share a mesh/sub-material, keep the more expressive mode:
+-- Add > AlphaTestAndBlend > AlphaBlend > AlphaTest > anything else > Opaque.
+fn w3dStrongerBlendMode a b =
+(
+	for bm in #(1, 7, 5, 6) do if a == bm or b == bm do return bm
+	if a == 0 then b else a
+)
+
+-- First shader that produces blend mode `bm`; undefined when none does.
+fn w3dShaderForBlendMode shaders bm =
+(
+	if shaders != undefined do
+		for sh in shaders do if (w3dShaderBlendMode sh) == bm do return sh
+	undefined
+)
+
+-- Everything that makes two single-pass materials different. vmName alone is
+-- not enough: Renegade assets reuse names like "silo_top" for other textures.
+fn w3dMaterialKey vm texFile blendMode sh txInfo =
+(
+	(vm.vmName as string) + "|" + (texFile as string) + "|" + (blendMode as string) + "|" + \
+		(vm.vmInfo as string) + "|" + (vm.vmArgs0 as string) + "|" + (vm.vmArgs1 as string) + "|" + \
+		(sh as string) + "|" + (if txInfo == undefined then "0" else (txInfo.attrs as string))
+)
+
+-- These helpers must stay ABOVE their callers: MAXScript treats a name that is
+-- not defined yet as an undefined local, and only a reload in the same session
+-- hides that.
+fn _w3dSetPassProp m baseName suffix value =
+(
+	-- Suffixed param names are only defined for the pass indices the plugin
+	-- exposes. A typo or a plugin built without pass 4 paramblocks is a real
+	-- bug, not something to silently swallow -- but we don't want one bad
+	-- param to abort the whole material build, so we catch+log per call.
+	local nm = (baseName + suffix) as Name
+	try ( setProperty m nm value )
+	catch ( format "*** [W3DMatl] setProperty % failed (value=%)\n" nm value )
+)
+
+-- Copy the file's exact shader state over the blend-mode preset, so settings a
+-- preset can't express (depth write off, detail blending, Custom blends) survive
+-- re-export. The enums in w3dmaterial.h have the same values as the file's.
+fn _w3dApplyShader m sfx sh =
+(
+	if sh == undefined do return false
+	_w3dSetPassProp m "blendmodesrc" sfx sh.srcBlend
+	_w3dSetPassProp m "blendmodedest" sfx sh.destBlend
+	_w3dSetPassProp m "customblendwritezbuffer" sfx (sh.depthMask != 0)
+	_w3dSetPassProp m "alphatest" sfx (sh.alphaTest != 0)
+	_w3dSetPassProp m "depthcmp" sfx sh.depthCompare
+	_w3dSetPassProp m "prigradient" sfx sh.priGradient
+	_w3dSetPassProp m "secgradient" sfx (sh.secGradient != 0)
+	_w3dSetPassProp m "detailcolour" sfx sh.detailColorFunc
+	_w3dSetPassProp m "detailalpha" sfx sh.detailAlphaFunc
+	true
+)
+
 -- W3D_CHUNK_TEXTURE_INFO attributes -> W3DMaterial per-stage texture toggles
 -- (v21.12). Only the ATTRIBUTES word is mapped -- AnimType/FrameCount/FrameRate
 -- are vestigial in BOTH engines (Renegade animates textures via UV mapper args,
@@ -71,7 +150,7 @@ fn _w3dApplySurfaceType m surfaceType =
 	catch ( format "*** [W3DMatl] wwSetSurfaceType failed (value=%) -- older max2w3d.dle?\n" surfaceType; false )
 )
 
-fn buildW3DMatl matName vm texFile blendMode w3dMatlAvailable surfaceType:0 txInfo: =
+fn buildW3DMatl matName vm texFile blendMode w3dMatlAvailable surfaceType:0 txInfo: srcShader: =
 (
 	if not w3dMatlAvailable do return undefined
 	local m = undefined
@@ -136,6 +215,8 @@ fn buildW3DMatl matName vm texFile blendMode w3dMatlAvailable surfaceType:0 txIn
 		setProperty m #blendmodedest 5 -- OneMinusSrcAlpha
 	)
 
+	if srcShader != unsupplied do _w3dApplyShader m "" srcShader
+
 	-- stage 0 texture
 	if texFile != undefined and texFile != "" do
 	(
@@ -155,18 +236,7 @@ fn buildW3DMatl matName vm texFile blendMode w3dMatlAvailable surfaceType:0 txIn
 	return m
 )
 
-fn _w3dSetPassProp m baseName suffix value =
-(
-	-- Suffixed param names are only defined for the pass indices the plugin
-	-- exposes. A typo or a plugin built without pass 4 paramblocks is a real
-	-- bug, not something to silently swallow -- but we don't want one bad
-	-- param to abort the whole material build, so we catch+log per call.
-	local nm = (baseName + suffix) as Name
-	try ( setProperty m nm value )
-	catch ( format "*** [W3DMatl] setProperty % failed (value=%)\n" nm value )
-)
-
-fn buildMultiPassW3DMatl matName vmList texList tex1List bmList w3dMatlAvailable surfaceType:0 txInfoList: txInfo1List: =
+fn buildMultiPassW3DMatl matName vmList texList tex1List bmList w3dMatlAvailable surfaceType:0 txInfoList: txInfo1List: shaderList: =
 (
 	-- Builds a single W3DMaterial with native multi-pass support.
 	-- Requires a max2w3d.dle build where pass 2/3/4 ParamBlock2 declarations have
@@ -262,6 +332,7 @@ fn buildMultiPassW3DMatl matName vmList texList tex1List bmList w3dMatlAvailable
 			_w3dSetPassProp m "blendmodesrc" sfx 2
 			_w3dSetPassProp m "blendmodedest" sfx 5
 		)
+		if shaderList != unsupplied do _w3dApplyShader m sfx shaderList[p]
 		if tex0 != undefined and tex0 != "" do
 		(
 			_w3dSetPassProp m "stage0texenabled" sfx true

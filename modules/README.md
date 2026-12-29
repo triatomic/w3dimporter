@@ -6,6 +6,8 @@
 1. Edit the relevant `modules/NN-*.ms` file.
 2. `pwsh -NoProfile -File build-w3dimporter.ps1`  -> regenerates `w3dimporter.ms`.
 3. `pwsh -NoProfile -File tools/check-build.ps1`   -> must print `BUILD GUARD OK`.
+4. `pwsh -NoProfile -File tools/test-import.ps1`   -> must print `IMPORT TEST OK` (about 1 minute;
+   starts its own headless 3ds Max).
 
 ## Layout (originally sliced from the v21.4 baseline)
 The modules began as byte-exact contiguous slices of the v21.4 monolith and now

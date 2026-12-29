@@ -25,27 +25,17 @@ rcMenu rltMainMenu
 	on mi_prefs picked do W3DPreferences.Open (try (getDialogPos rltMain) catch ([100,100]))
 	on mi_clean picked do
 	(
-		-- Delete the w3di_*.w3d files we extracted from mixes into Max's temp
-		-- directory. Pattern matches our ExtractMixEntry naming scheme; nothing
-		-- else in #temp uses that prefix, so unrelated Max temp data is safe.
-		local pat = (getDir #temp) + "\\w3di_*.w3d"
-		local hits = getFiles pat
+		-- Delete the .w3d files extracted from mixes: DoSelectFromMix puts them in
+		-- #temp\w3di_<mix name>\ (loose w3di_*.w3d files are from before v21.14).
+		-- Nothing else in #temp uses that prefix.
+		local hits = getFiles ((getDir #temp) + "\\w3di_*.w3d")
+		for d in (getDirectories ((getDir #temp) + "\\w3di_*")) do join hits (getFiles (d + "*.w3d"))
 		local removed = 0
 		for f in hits do ( if (deleteFile f) do removed += 1 )
 		messageBox ("Cleaned " + (removed as string) + " temp file(s) from\n" + (getDir #temp)) \
 			title:"Clean Temp" beep:false
 	)
 )
-
-macroscript ImportW3D
-	-- NOTE: macroscript category must be a string literal, so it stays
-	-- version-free on purpose -- a versioned category would orphan users'
-	-- toolbar buttons on every release.
-	category: "W3D Importer/Processor Cabal"
-	buttontext: "Import W3D"
-	tooltip: "W3D Importer"
-	icon:#("gMax",2)
-( createDialog rltMain menu:rltMainMenu )
 
 -- Title is version-free here; the open handler appends ::W3DImporterVersion
 -- so the caption always matches the single version constant at file top.
@@ -95,11 +85,26 @@ rollout rltMain "W3D Importer" width:177 height:314
 	(
 		if ckbBatchProcessing.checked then
 		(
-			fldrPath = getSavePath()
-			if (fldrPath != undefined) do
+			local fldrPath = getSavePath caption:"Folder with .w3d files to import"
+			local w3dFiles = if fldrPath != undefined then (getFiles (fldrPath + "\\*.w3d")) else #()
+			if fldrPath != undefined and w3dFiles.count == 0 do messageBox "No .w3d files in that folder." title:"Batch import"
+
+			-- Each file is saved as a .max next to it and the scene is reset, so
+			-- protect existing .max files and the scene that is open now.
+			local existing = for f in w3dFiles where doesFileExist ((substring f 1 (f.count - 4)) + ".max") collect f
+			if existing.count > 0 do
 			(
-				w3dFiles = getFiles(fldrPath + "\\*.w3d")
-				for i=1 to w3dFiles.count do
+				case (yesNoCancelBox ((existing.count as string) + " of these files already have a .max file with the same name.\n\nYes = overwrite them\nNo = skip those files\nCancel = stop") title:"Batch import") of
+				(
+					#no: w3dFiles = for f in w3dFiles where (findItem existing f) == 0 collect f
+					#cancel: w3dFiles = #()
+				)
+			)
+			if w3dFiles.count > 0 and checkForSave() do
+			(
+				resetMaxFile #noPrompt
+				::w3dImportAborted = false
+				for i=1 to w3dFiles.count while not ::w3dImportAborted do
 				( cfW3DImporter w3dFiles[i] ckbSplitDependencies.checked rbgAutoBind.state true ckbDebugOutput.checked ckbUseW3DMatl.checked (not ckbIgnoreErrors.checked) ckbFixNormals.checked ckbTga2Dds.checked ckbFixVertices.checked ckbNoMultiMat.checked ckbTga2DdsRev.checked ckbUseWWSkin.checked (if ckbUseExternalSkel.checked then externalSkeletonFile else undefined) ckbImportExtendedW3D.checked )
 			)
 		)

@@ -71,6 +71,15 @@ fn w3dSetMigrationFlag v = ( setINISetting (w3dMigIni()) "Migration" "LegacyEntr
 fn w3dGetAutoStart = ( (getINISetting (w3dMigIni()) "Startup" "AutoOpen") == "1" )
 fn w3dSetAutoStart onoff = ( setINISetting (w3dMigIni()) "Startup" "AutoOpen" (if onoff then "1" else "0") )
 
+-- Macro file of the pre-modular "Import W3D" entry. Versions before v21.14
+-- re-created it on every load.
+fn w3dDeleteLegacyMacro =
+(
+    local orphan = (getDir #userMacros) + "\\W3D Importer_Processor Cabal-ImportW3D.mcr"
+    if doesFileExist orphan then (deleteFile orphan) else false
+)
+if w3dGetMigrationFlag() == "removed" do w3dDeleteLegacyMacro()
+
 -- Remove the legacy "Import W3D" item + its orphan macro file, remember the
 -- choice, and confirm. Called from the migration prompt's Remove button.
 fn w3dDoLegacyRemove =
@@ -79,9 +88,7 @@ fn w3dDoLegacyRemove =
     local n = 0
     if m != undefined do n = w3dRemoveMenuItems m "Import W3D"
     if n > 0 do menuMan.updateMenuBar()
-    -- delete the orphan macro file so it can't re-register next session
-    local orphan = (getDir #userMacros) + "\\W3D Importer_Processor Cabal-ImportW3D.mcr"
-    try ( if (doesFileExist orphan) do deleteFile orphan ) catch ()
+    w3dDeleteLegacyMacro()
     w3dSetMigrationFlag "removed"
     messageBox "Removed the duplicate.\n\nW3D Importer is ready under W3D Tools > W3D Importer." title:"W3D Importer"
 )
@@ -185,7 +192,7 @@ fn w3dUninstall =
 		local m = menuMan.findMenu "W3D Tools"
 		if m != undefined do
 		(
-			local n = w3dRemoveMenuItems m "W3D Importer"
+			local n = (w3dRemoveMenuItems m "W3D Importer") + (w3dRemoveMenuItems m "Import W3D")
 			if n > 0 do append parts "menu entry"
 			if m.numItems() == 0 do
 			(
@@ -210,6 +217,7 @@ fn w3dUninstall =
 	-- macroScript file (category "W3D Tools", name W3D_Importer)
 	local mcr = (getDir #userMacros) + "\\W3D Tools-W3D_Importer.mcr"
 	if doesFileExist mcr do ( try ( deleteFile mcr; append parts "macro" ) catch () )
+	if w3dDeleteLegacyMacro() do append parts "old Import W3D macro"
 	if parts.count == 0 then "nothing to remove."
 	else
 	(
